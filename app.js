@@ -1,0 +1,945 @@
+import { NexusCloud } from "./firebase-cloud.js";
+
+const STORAGE_KEY = "nexus_ai_web_state_v2";
+
+const DEFAULT_STUDIO_HTML = `<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <style>
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: grid;
+      place-items: center;
+      font-family: system-ui, sans-serif;
+      background: linear-gradient(135deg, #eff6ff, #dbeafe);
+      color: #0f172a;
+    }
+    .card {
+      padding: 28px;
+      border-radius: 24px;
+      background: rgba(255,255,255,0.78);
+      backdrop-filter: blur(18px);
+      border: 1px solid rgba(255,255,255,0.9);
+      box-shadow: 0 18px 40px rgba(37,99,235,0.18);
+      text-align: center;
+    }
+    button {
+      margin-top: 12px;
+      padding: 10px 18px;
+      border-radius: 999px;
+      border: none;
+      background: #2563eb;
+      color: white;
+      font-weight: 600;
+      cursor: pointer;
+    }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h2>NE&gt;&lt;US Web Studio</h2>
+    <p>Edita el código HTML/CSS/JS y observa el resultado en vivo.</p>
+    <button onclick="document.querySelector('p').textContent='¡Liquid Glass funcionando en vivo!'">
+      Probar interactividad
+    </button>
+  </div>
+</body>
+</html>`;
+
+const state = loadState();
+let pendingAttachments = [];
+let recognition = null;
+let isListening = false;
+let cloudUser = null;
+let unsubscribeCloudThreads = null;
+let nodeServerInfo = { available: false, serverAiReady: false, baseUrl: "" };
+
+function loadState() {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (raw) return JSON.parse(raw);
+  } catch (_) {}
+  return {
+    authenticated: false,
+    devMode: false,
+    userLabel: "Usuario",
+    theme: "light",
+    accent: "blue",
+    fontScale: 100,
+    mode: "RESEARCH",
+    webSearch: false,
+    deepResearch: false,
+    serverUrl: "",
+    studioCode: DEFAULT_STUDIO_HTML,
+    threads: [],
+    activeThreadId: null
+  };
+}
+
+function saveStateLocal() {
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+  } catch (_) {}
+}
+
+// DOM refs
+const authGate = document.getElementById("auth-gate");
+const authErrorBanner = document.getElementById("auth-error-banner");
+const appShell = document.getElementById("app-shell");
+const devBadge = document.getElementById("dev-badge");
+const syncBadge = document.getElementById("sync-badge");
+const sessionUserLabel = document.getElementById("session-user-label");
+const googleAccountLabel = document.getElementById("google-account-label");
+const cloudStatusDetail = document.getElementById("cloud-status-detail");
+const librarySyncSubtitle = document.getElementById("library-sync-subtitle");
+const messagesList = document.getElementById("messages-list");
+const emptyChatState = document.getElementById("empty-chat-state");
+const starterCards = document.getElementById("starter-cards");
+const emptyGreeting = document.getElementById("empty-greeting");
+const promptInput = document.getElementById("prompt-input");
+const attachmentsStrip = document.getElementById("attachments-strip");
+const dragOverlay = document.getElementById("drag-overlay");
+const codeEditorTextarea = document.getElementById("code-editor-textarea");
+const livePreviewFrame = document.getElementById("live-preview-frame");
+const libraryList = document.getElementById("library-threads-list");
+const toolsModal = document.getElementById("tools-modal");
+const serverUrlInput = document.getElementById("server-url-input");
+
+const STARTERS_BY_MODE = {
+  RESEARCH: [
+    "Investiga y compara las últimas novedades de Android 16 y WebAssembly",
+    "Redacta una especificación técnica clara para una app multiplataforma",
+    "Resume las mejores prácticas para interfaces Liquid Glass"
+  ],
+  DATA: [
+    "Analiza estos ingresos: Q1 120k, Q2 145k, Q3 138k, Q4 192k y proyecta el siguiente año",
+    "Detecta anomalías en estas latencias API: 12, 14, 15, 89, 13 ms"
+  ],
+  IMAGE: [
+    "Describe un concepto visual estilo Liquid Glass azul claro minimalista",
+    "Analiza los colores y composición de la imagen que acabo de soltar"
+  ],
+  CODE: [
+    "Crea una landing page interactiva con barra Liquid Glass en HTML y CSS",
+    "Genera un panel de métricas responsive con JavaScript puro"
+  ]
+};
+
+function getServerBaseUrl() {
+  const custom = (state.serverUrl || "").trim().replace(/\/+$/, "");
+  if (custom) return custom;
+  // Same-origin if running over http/https (works automatically with node server.js)
+  if (window.location.protocol.startsWith("http")) {
+    return window.location.origin;
+  }
+  return "";
+}
+
+async function detectNodeServer() {
+  const base = getServerBaseUrl();
+  if (!base) {
+    nodeServerInfo = { available: false, serverAiReady: false, baseUrl: "" };
+    updateSyncStatusUi();
+    return;
+  }
+  try {
+    const res = await fetch(`${base}/api/health`, { method: "GET" });
+    const ct = res.headers.get("content-type") || "";
+    if (res.ok && ct.includes("application/json")) {
+      const data = await res.json();
+      if (data && data.ok) {
+        nodeServerInfo = {
+          available: true,
+          serverAiReady: Boolean(data.serverAiReady),
+          baseUrl: base
+        };
+        await pullStateFromNodeServer();
+        updateSyncStatusUi();
+        return;
+      }
+    }
+  } catch (_) {}
+  nodeServerInfo = { available: false, serverAiReady: false, baseUrl: "" };
+  updateSyncStatusUi();
+}
+
+async function pullStateFromNodeServer() {
+  if (!nodeServerInfo.available) return;
+  try {
+    const res = await fetch(`${nodeServerInfo.baseUrl}/api/state`);
+    if (!res.ok) return;
+    const db = await res.json();
+    if (Array.isArray(db.threads) && db.threads.length > 0 && !cloudUser) {
+      state.threads = db.threads;
+      if (!state.activeThreadId) state.activeThreadId = db.threads[0].id;
+      saveStateLocal();
+      renderMessages();
+      renderLibrary();
+    }
+    if (typeof db.studioCode === "string" && db.studioCode.trim()) {
+      state.studioCode = db.studioCode;
+      codeEditorTextarea.value = db.studioCode;
+      saveStateLocal();
+    }
+  } catch (_) {}
+}
+
+async function pushThreadToNodeServer(thread) {
+  if (!nodeServerInfo.available) return;
+  try {
+    await fetch(`${nodeServerInfo.baseUrl}/api/threads`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ thread, studioCode: state.studioCode })
+    });
+  } catch (_) {}
+}
+
+function updateSyncStatusUi() {
+  if (cloudUser) {
+    syncBadge.textContent = "☁️ Cloud Firestore";
+    syncBadge.className = "status-badge online";
+    googleAccountLabel.textContent = `Google: ${cloudUser.email || cloudUser.displayName}`;
+    cloudStatusDetail.textContent =
+      "Conectado a Firebase Cloud Firestore y Firebase AI Logic. Tus datos se guardan en el servidor y se sincronizan con la APK.";
+    librarySyncSubtitle.textContent = "Sincronizado en tiempo real con Firebase Cloud Firestore.";
+    document.getElementById("btn-connect-google").textContent = "Conectado ✓";
+  } else if (nodeServerInfo.available) {
+    syncBadge.textContent = "🖥️ Servidor Node";
+    syncBadge.className = "status-badge online";
+    googleAccountLabel.textContent = "Sin cuenta Google (usando servidor Node)";
+    cloudStatusDetail.textContent = `Conectado al servidor backend (${nodeServerInfo.baseUrl}). Los chats y proyectos se guardan en el servidor.`;
+    librarySyncSubtitle.textContent = "Guardado en el servidor backend.";
+    document.getElementById("btn-connect-google").textContent = "Conectar con Google";
+  } else {
+    syncBadge.textContent = "☁️ Firebase AI";
+    syncBadge.className = "status-badge online";
+    googleAccountLabel.textContent = "Modo Dev (inicia con Google para guardar en Cloud)";
+    cloudStatusDetail.textContent =
+      "Inicia sesión con Google para guardar tus chats y código en Firebase Cloud Firestore, o ejecuta node server.js para almacenamiento en servidor propio.";
+    librarySyncSubtitle.textContent =
+      "Conecta Google para guardar en Cloud Firestore (actualmente caché local).";
+    document.getElementById("btn-connect-google").textContent = "Conectar con Google";
+  }
+}
+
+function applyTheme() {
+  document.documentElement.setAttribute("data-theme", state.theme || "light");
+  document.documentElement.setAttribute("data-accent", state.accent || "blue");
+  document.documentElement.style.setProperty("--font-scale", ((state.fontScale || 100) / 100).toString());
+
+  document.querySelectorAll("[data-theme-set]").forEach((b) => {
+    b.classList.toggle("active", b.dataset.themeSet === state.theme);
+  });
+  document.querySelectorAll("[data-accent-set]").forEach((b) => {
+    b.classList.toggle("active", b.dataset.accentSet === state.accent);
+  });
+  const range = document.getElementById("font-scale-range");
+  const val = document.getElementById("font-scale-val");
+  if (range) range.value = state.fontScale || 100;
+  if (val) val.textContent = `${state.fontScale || 100}%`;
+}
+
+function syncAuthView() {
+  if (state.authenticated || cloudUser) {
+    authGate.classList.add("hidden");
+    appShell.classList.remove("hidden");
+    devBadge.classList.toggle("hidden", !state.devMode || Boolean(cloudUser));
+    sessionUserLabel.textContent = cloudUser
+      ? `Sesión: ${cloudUser.email || cloudUser.displayName}`
+      : "Sesión: Modo Developer";
+  } else {
+    authGate.classList.remove("hidden");
+    appShell.classList.add("hidden");
+  }
+  updateSyncStatusUi();
+}
+
+function getActiveThread() {
+  if (!state.activeThreadId) return null;
+  return state.threads.find((t) => t.id === state.activeThreadId) || null;
+}
+
+function ensureThread(firstPrompt) {
+  let thread = getActiveThread();
+  if (!thread) {
+    thread = {
+      id: `thr_${Date.now()}`,
+      title: (firstPrompt || "Nueva conversación").slice(0, 60),
+      mode: state.mode || "RESEARCH",
+      modelName: document.getElementById("model-select")?.value || "gemini-3.8-flash",
+      updatedAt: new Date().toLocaleString(),
+      messages: []
+    };
+    state.threads.unshift(thread);
+    state.activeThreadId = thread.id;
+  }
+  return thread;
+}
+
+function renderStarters() {
+  const greetings = {
+    RESEARCH: "¡Hola! Qué bueno verte por aquí",
+    DATA: "Vamos a explorar tus datos",
+    IMAGE: "¿Qué creamos juntos hoy?",
+    CODE: "¿Qué programamos juntos hoy?"
+  };
+  emptyGreeting.textContent = greetings[state.mode] || greetings.RESEARCH;
+  const list = STARTERS_BY_MODE[state.mode] || STARTERS_BY_MODE.RESEARCH;
+  starterCards.innerHTML = "";
+  list.forEach((text) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "starter-btn";
+    btn.textContent = text;
+    btn.addEventListener("click", () => {
+      promptInput.value = text;
+      sendCurrentPrompt();
+    });
+    starterCards.appendChild(btn);
+  });
+}
+
+function renderAttachments() {
+  if (pendingAttachments.length === 0) {
+    attachmentsStrip.classList.add("hidden");
+    attachmentsStrip.innerHTML = "";
+    return;
+  }
+  attachmentsStrip.classList.remove("hidden");
+  attachmentsStrip.innerHTML = "";
+  pendingAttachments.forEach((att, idx) => {
+    const chip = document.createElement("div");
+    chip.className = "attach-chip";
+    if (att.dataUrl && att.type.startsWith("image/")) {
+      const img = document.createElement("img");
+      img.src = att.dataUrl;
+      img.alt = att.name;
+      chip.appendChild(img);
+    }
+    const nameSpan = document.createElement("span");
+    nameSpan.textContent = att.name;
+    chip.appendChild(nameSpan);
+
+    const rm = document.createElement("button");
+    rm.type = "button";
+    rm.className = "icon-btn-sm";
+    rm.style.width = "22px";
+    rm.style.height = "22px";
+    rm.textContent = "✕";
+    rm.addEventListener("click", () => {
+      pendingAttachments.splice(idx, 1);
+      renderAttachments();
+    });
+    chip.appendChild(rm);
+    attachmentsStrip.appendChild(chip);
+  });
+}
+
+function renderMessages() {
+  const thread = getActiveThread();
+  if (!thread || !Array.isArray(thread.messages) || thread.messages.length === 0) {
+    emptyChatState.classList.remove("hidden");
+    messagesList.classList.add("hidden");
+    messagesList.innerHTML = "";
+    renderStarters();
+    return;
+  }
+  emptyChatState.classList.add("hidden");
+  messagesList.classList.remove("hidden");
+  messagesList.innerHTML = "";
+
+  thread.messages.forEach((msg) => {
+    const row = document.createElement("div");
+    row.className = `msg-row ${msg.role === "user" ? "user" : "assistant"}`;
+
+    if (msg.role !== "user") {
+      const av = document.createElement("div");
+      av.className = "msg-avatar";
+      av.textContent = "><";
+      row.appendChild(av);
+    }
+
+    const bubble = document.createElement("div");
+    bubble.className = "msg-bubble";
+
+    if (msg.attachments && msg.attachments.length > 0) {
+      const attWrap = document.createElement("div");
+      attWrap.className = "msg-attachments";
+      msg.attachments.forEach((att) => {
+        if (att.dataUrl && att.type && att.type.startsWith("image/")) {
+          const img = document.createElement("img");
+          img.src = att.dataUrl;
+          img.alt = att.name;
+          img.className = "msg-thumb";
+          attWrap.appendChild(img);
+        } else {
+          const pill = document.createElement("span");
+          pill.className = "msg-file-pill";
+          pill.textContent = `📎 ${att.name}`;
+          attWrap.appendChild(pill);
+        }
+      });
+      bubble.appendChild(attWrap);
+    }
+
+    const codeRegex = /```(\w+)?\n([\s\S]*?)```/g;
+    let lastIdx = 0;
+    let match;
+    const content = msg.content || "";
+    while ((match = codeRegex.exec(content)) !== null) {
+      if (match.index > lastIdx) {
+        bubble.appendChild(document.createTextNode(content.slice(lastIdx, match.index)));
+      }
+      const lang = match[1] || "html";
+      const code = match[2];
+      const card = document.createElement("div");
+      card.className = "code-block-card";
+
+      const header = document.createElement("div");
+      header.className = "code-block-header";
+      header.innerHTML = `<span>${escapeHtml(lang.toUpperCase())}</span>`;
+
+      const openBtn = document.createElement("button");
+      openBtn.type = "button";
+      openBtn.className = "btn-primary-sm";
+      openBtn.textContent = "Abrir en Studio";
+      openBtn.addEventListener("click", () => {
+        state.studioCode = code;
+        codeEditorTextarea.value = code;
+        saveStateLocal();
+        switchTab("view-studio");
+        updateStudioPreview();
+      });
+      header.appendChild(openBtn);
+
+      const pre = document.createElement("pre");
+      pre.textContent = code;
+      card.appendChild(header);
+      card.appendChild(pre);
+      bubble.appendChild(card);
+      lastIdx = match.index + match[0].length;
+    }
+    if (lastIdx < content.length) {
+      bubble.appendChild(document.createTextNode(content.slice(lastIdx)));
+    }
+
+    row.appendChild(bubble);
+    messagesList.appendChild(row);
+  });
+
+  const scrollBox = document.getElementById("chat-drop-zone");
+  scrollBox.scrollTop = scrollBox.scrollHeight;
+}
+
+function renderLibrary() {
+  libraryList.innerHTML = "";
+  if (state.threads.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "thread-card";
+    empty.innerHTML =
+      "<strong>Sin conversaciones guardadas</strong><p class='muted-text'>Empieza un chat y se guardará automáticamente.</p>";
+    libraryList.appendChild(empty);
+    return;
+  }
+  state.threads.forEach((thr) => {
+    const card = document.createElement("div");
+    card.className = "thread-card";
+    const count = thr.messages?.length ?? thr.messageCount ?? 0;
+    const cloudTag = thr.fromCloud ? " · ☁️ Cloud" : nodeServerInfo.available ? " · 🖥️ Servidor" : "";
+    card.innerHTML = `<strong>${escapeHtml(thr.title)}</strong><p class="muted-text">${count} mensajes · ${escapeHtml(
+      thr.updatedAt || ""
+    )}${cloudTag}</p>`;
+    card.addEventListener("click", async () => {
+      state.activeThreadId = thr.id;
+      if (cloudUser && (!thr.messages || thr.messages.length === 0)) {
+        try {
+          thr.messages = await NexusCloud.loadThreadMessages(thr.id);
+        } catch (err) {
+          console.warn("Error loading cloud messages:", err);
+        }
+      }
+      saveStateLocal();
+      renderMessages();
+      switchTab("view-chat");
+    });
+    libraryList.appendChild(card);
+  });
+}
+
+function escapeHtml(str) {
+  return String(str).replace(/[&<>"']/g, (c) =>
+    ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c])
+  );
+}
+
+async function queryServerOrFirebaseAi(promptText, attachments, history) {
+  const modelId = document.getElementById("model-select").value || "gemini-3.8-flash";
+
+  // 1. Try dedicated Node server AI proxy if available and configured
+  if (nodeServerInfo.available && nodeServerInfo.serverAiReady) {
+    const res = await fetch(`${nodeServerInfo.baseUrl}/api/ai/chat`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        promptText,
+        mode: state.mode,
+        model: modelId,
+        attachments,
+        history
+      })
+    });
+    if (res.ok) {
+      return await res.json();
+    }
+  }
+
+  // 2. Call Firebase AI Logic Web SDK directly (same project as Android app)
+  return await NexusCloud.generateWithFirebaseAi({
+    modelId,
+    mode: state.mode,
+    promptText,
+    attachments,
+    history
+  });
+}
+
+async function sendCurrentPrompt() {
+  const text = promptInput.value.trim();
+  if (!text && pendingAttachments.length === 0) return;
+
+  const attachmentsCopy = [...pendingAttachments];
+  pendingAttachments = [];
+  renderAttachments();
+  promptInput.value = "";
+
+  const thread = ensureThread(text || attachmentsCopy[0]?.name);
+  if (!Array.isArray(thread.messages)) thread.messages = [];
+
+  const userMsg = {
+    id: `msg_u_${Date.now()}`,
+    role: "user",
+    content: text || "[Archivo adjunto]",
+    attachments: attachmentsCopy
+  };
+  const historyBefore = [...thread.messages];
+  thread.messages.push(userMsg);
+  thread.updatedAt = new Date().toLocaleString();
+  saveStateLocal();
+  renderMessages();
+
+  // Persist user message to server (Firestore + Node if available)
+  if (cloudUser) {
+    NexusCloud.saveThreadAndMessage({
+      thread,
+      message: userMsg,
+      totalMessages: thread.messages.length
+    }).catch((err) => console.warn("Cloud save user msg error:", err));
+  }
+  pushThreadToNodeServer(thread);
+
+  // Temporary thinking bubble
+  const thinkingMsg = {
+    id: `msg_thinking_${Date.now()}`,
+    role: "assistant",
+    content: "⏳ Generando respuesta en el servidor..."
+  };
+  thread.messages.push(thinkingMsg);
+  renderMessages();
+
+  try {
+    const result = await queryServerOrFirebaseAi(text, attachmentsCopy, historyBefore);
+    thread.messages.pop();
+    const aiMsg = {
+      id: `msg_a_${Date.now()}`,
+      role: "assistant",
+      content: result.text,
+      modelUsed: result.modelUsed
+    };
+    thread.messages.push(aiMsg);
+    thread.updatedAt = new Date().toLocaleString();
+    saveStateLocal();
+    renderMessages();
+    renderLibrary();
+
+    if (cloudUser) {
+      NexusCloud.saveThreadAndMessage({
+        thread,
+        message: aiMsg,
+        totalMessages: thread.messages.length
+      }).catch((err) => console.warn("Cloud save assistant msg error:", err));
+    }
+    pushThreadToNodeServer(thread);
+  } catch (err) {
+    thread.messages.pop();
+    const rawMsg = String(err?.message || err || "");
+    const domainHost = window.location.hostname;
+    let friendlyError;
+    if (/app check|401|unauthenticated/i.test(rawMsg)) {
+      friendlyError =
+        `El servidor Firebase AI Logic rechazó el token de App Check para este dominio web (${domainHost}).\n\n` +
+        `Soluciones sin pedir API local:\n` +
+        `1. Registra ${domainHost} en Firebase Console → App Check / reCAPTCHA Enterprise para el proyecto gen-lang-client-0170236143.\n` +
+        `2. O inicia el servidor incluido (node server.js) con GEMINI_API_KEY en el servidor y conéctalo en Ajustes.`;
+    } else {
+      friendlyError = `Error de conexión con el servidor IA: ${rawMsg}`;
+    }
+    thread.messages.push({
+      id: `msg_err_${Date.now()}`,
+      role: "assistant",
+      content: friendlyError
+    });
+    saveStateLocal();
+    renderMessages();
+  }
+}
+
+function handleFiles(fileList) {
+  Array.from(fileList || []).forEach((file) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const isImage = (file.type || "").startsWith("image/");
+      pendingAttachments.push({
+        name: file.name,
+        type: file.type || "application/octet-stream",
+        dataUrl: isImage && typeof reader.result === "string" ? reader.result : null,
+        textContent: !isImage && typeof reader.result === "string" ? reader.result : null
+      });
+      renderAttachments();
+    };
+    if ((file.type || "").startsWith("image/")) {
+      reader.readAsDataURL(file);
+    } else {
+      reader.readAsText(file);
+    }
+  });
+}
+
+function switchTab(tabId) {
+  document.querySelectorAll(".tab-view").forEach((view) => {
+    view.classList.toggle("active", view.id === tabId);
+  });
+  document.querySelectorAll(".dock-item").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.tab === tabId);
+  });
+  if (tabId === "view-library") renderLibrary();
+  if (tabId === "view-studio") {
+    codeEditorTextarea.value = state.studioCode || DEFAULT_STUDIO_HTML;
+    updateStudioPreview();
+  }
+}
+
+function updateStudioPreview() {
+  livePreviewFrame.srcdoc = codeEditorTextarea.value || DEFAULT_STUDIO_HTML;
+}
+
+function downloadFile(filename, content, mime = "text/html") {
+  const blob = new Blob([content], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+}
+
+async function handleGoogleLogin() {
+  authErrorBanner.classList.add("hidden");
+  try {
+    const user = await NexusCloud.signInWithGoogle();
+    cloudUser = user;
+    state.authenticated = true;
+    state.devMode = false;
+    saveStateLocal();
+    syncAuthView();
+  } catch (err) {
+    const code = err?.code || "";
+    const msg =
+      code === "auth/unauthorized-domain"
+        ? `Añade el dominio "${window.location.hostname}" en Firebase Console → Authentication → Settings → Authorized domains, o entra en Modo Dev.`
+        : `No se pudo iniciar sesión con Google (${err.message || code}). Puedes usar Modo Dev mientras tanto.`;
+    authErrorBanner.textContent = msg;
+    authErrorBanner.classList.remove("hidden");
+  }
+}
+
+function attachCloudSubscriptions(user) {
+  if (unsubscribeCloudThreads) {
+    unsubscribeCloudThreads();
+    unsubscribeCloudThreads = null;
+  }
+  if (!user) return;
+  NexusCloud.ensureUserProfile(user, state).catch(() => {});
+  unsubscribeCloudThreads = NexusCloud.subscribeThreads(
+    (cloudThreads) => {
+      // Preserve loaded messages for any already-opened thread
+      const msgCache = new Map(state.threads.map((t) => [t.id, t.messages]));
+      state.threads = cloudThreads.map((ct) => ({
+        ...ct,
+        messages: msgCache.get(ct.id) || []
+      }));
+      saveStateLocal();
+      renderLibrary();
+    },
+    (err) => console.warn("Firestore threads subscribe error:", err)
+  );
+  NexusCloud.loadLatestStudioProject()
+    .then((proj) => {
+      if (proj && proj.encryptedCode) {
+        state.studioCode = proj.encryptedCode;
+        codeEditorTextarea.value = proj.encryptedCode;
+        saveStateLocal();
+      }
+    })
+    .catch(() => {});
+}
+
+// Event bindings
+document.getElementById("btn-enter-google").addEventListener("click", handleGoogleLogin);
+document.getElementById("btn-connect-google").addEventListener("click", handleGoogleLogin);
+
+document.getElementById("btn-enter-dev").addEventListener("click", () => {
+  state.authenticated = true;
+  state.devMode = true;
+  saveStateLocal();
+  syncAuthView();
+  renderMessages();
+});
+
+document.getElementById("btn-sign-out").addEventListener("click", async () => {
+  if (cloudUser) {
+    await NexusCloud.signOutUser().catch(() => {});
+  }
+  cloudUser = null;
+  state.authenticated = false;
+  saveStateLocal();
+  syncAuthView();
+});
+
+document.querySelectorAll(".dock-item").forEach((btn) => {
+  btn.addEventListener("click", () => switchTab(btn.dataset.tab));
+});
+
+document.querySelectorAll(".mode-pill[data-mode]").forEach((pill) => {
+  pill.addEventListener("click", () => {
+    state.mode = pill.dataset.mode;
+    document.querySelectorAll(".mode-pill[data-mode]").forEach((p) => p.classList.toggle("active", p === pill));
+    saveStateLocal();
+    renderStarters();
+  });
+});
+
+document.getElementById("btn-new-thread").addEventListener("click", () => {
+  state.activeThreadId = null;
+  saveStateLocal();
+  renderMessages();
+});
+
+document.getElementById("btn-web-search").addEventListener("click", (e) => {
+  state.webSearch = !state.webSearch;
+  e.currentTarget.classList.toggle("active", state.webSearch);
+  saveStateLocal();
+});
+
+document.getElementById("btn-deep-research").addEventListener("click", (e) => {
+  state.deepResearch = !state.deepResearch;
+  e.currentTarget.classList.toggle("active", state.deepResearch);
+  saveStateLocal();
+});
+
+document.getElementById("btn-send").addEventListener("click", sendCurrentPrompt);
+promptInput.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.shiftKey) {
+    e.preventDefault();
+    sendCurrentPrompt();
+  }
+});
+
+document.getElementById("btn-attach-file").addEventListener("click", () => document.getElementById("file-input").click());
+document.getElementById("btn-attach-image").addEventListener("click", () => document.getElementById("image-input").click());
+document.getElementById("file-input").addEventListener("change", (e) => handleFiles(e.target.files));
+document.getElementById("image-input").addEventListener("change", (e) => handleFiles(e.target.files));
+
+document.getElementById("btn-export-bundle").addEventListener("click", () => {
+  downloadFile("nexus_web_project.html", state.studioCode || DEFAULT_STUDIO_HTML, "text/html");
+});
+
+// Drag & Drop support
+window.addEventListener("dragover", (e) => {
+  e.preventDefault();
+  if (state.authenticated || cloudUser) dragOverlay.classList.remove("hidden");
+});
+window.addEventListener("dragleave", (e) => {
+  if (e.clientX <= 0 || e.clientY <= 0 || e.clientX >= window.innerWidth || e.clientY >= window.innerHeight) {
+    dragOverlay.classList.add("hidden");
+  }
+});
+window.addEventListener("drop", (e) => {
+  e.preventDefault();
+  dragOverlay.classList.add("hidden");
+  if (!state.authenticated && !cloudUser) return;
+  if (e.dataTransfer?.files?.length) {
+    handleFiles(e.dataTransfer.files);
+  } else {
+    const droppedText = e.dataTransfer?.getData("text/plain");
+    if (droppedText) {
+      promptInput.value = (promptInput.value ? promptInput.value + "\n" : "") + droppedText;
+    }
+  }
+});
+
+// Voice Dictation
+const voiceBtn = document.getElementById("btn-voice-input");
+voiceBtn.addEventListener("click", () => {
+  const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!SpeechRec) {
+    alert("Tu navegador no soporta reconocimiento de voz Web Speech API.");
+    return;
+  }
+  if (isListening && recognition) {
+    recognition.stop();
+    return;
+  }
+  recognition = new SpeechRec();
+  recognition.lang = "es-ES";
+  recognition.onstart = () => {
+    isListening = true;
+    voiceBtn.classList.add("listening");
+  };
+  recognition.onresult = (event) => {
+    const transcript = event.results?.[0]?.[0]?.transcript || "";
+    if (transcript) promptInput.value = (promptInput.value ? promptInput.value + " " : "") + transcript;
+  };
+  recognition.onend = () => {
+    isListening = false;
+    voiceBtn.classList.remove("listening");
+  };
+  recognition.start();
+});
+
+// Studio controls
+document.getElementById("studio-tab-editor").addEventListener("click", () => {
+  document.getElementById("studio-tab-editor").classList.add("active");
+  document.getElementById("studio-tab-preview").classList.remove("active");
+  document.getElementById("studio-editor-pane").classList.add("active");
+  document.getElementById("studio-preview-pane").classList.remove("active");
+});
+document.getElementById("studio-tab-preview").addEventListener("click", () => {
+  document.getElementById("studio-tab-preview").classList.add("active");
+  document.getElementById("studio-tab-editor").classList.remove("active");
+  document.getElementById("studio-preview-pane").classList.add("active");
+  document.getElementById("studio-editor-pane").classList.remove("active");
+  updateStudioPreview();
+});
+codeEditorTextarea.addEventListener("input", () => {
+  state.studioCode = codeEditorTextarea.value;
+  saveStateLocal();
+});
+document.getElementById("btn-studio-save-cloud").addEventListener("click", async () => {
+  state.studioCode = codeEditorTextarea.value;
+  saveStateLocal();
+  let savedRemote = false;
+  if (cloudUser) {
+    savedRemote = await NexusCloud.saveStudioProject({
+      projectId: "web_studio_default",
+      name: "NE><US Web Studio",
+      language: "html",
+      code: state.studioCode
+    }).catch(() => false);
+  }
+  if (nodeServerInfo.available) {
+    await pushThreadToNodeServer(getActiveThread() || { id: "studio_sync", title: "Studio", messages: [] });
+    savedRemote = true;
+  }
+  alert(savedRemote ? "Proyecto guardado en el servidor." : "Guardado localmente. Conecta Google para guardar en Cloud Firestore.");
+});
+document.getElementById("btn-studio-reset").addEventListener("click", () => {
+  state.studioCode = DEFAULT_STUDIO_HTML;
+  codeEditorTextarea.value = DEFAULT_STUDIO_HTML;
+  saveStateLocal();
+  updateStudioPreview();
+});
+document.getElementById("btn-studio-download").addEventListener("click", () => {
+  downloadFile("nexus_studio_app.html", codeEditorTextarea.value || DEFAULT_STUDIO_HTML);
+});
+
+// Settings controls
+document.querySelectorAll("[data-theme-set]").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    state.theme = btn.dataset.themeSet;
+    saveStateLocal();
+    applyTheme();
+    if (cloudUser) NexusCloud.updateUserPreferences(state).catch(() => {});
+  });
+});
+document.querySelectorAll("[data-accent-set]").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    state.accent = btn.dataset.accentSet;
+    saveStateLocal();
+    applyTheme();
+  });
+});
+document.getElementById("font-scale-range").addEventListener("input", (e) => {
+  state.fontScale = Number(e.target.value);
+  saveStateLocal();
+  applyTheme();
+});
+document.getElementById("btn-quick-theme").addEventListener("click", () => switchTab("view-settings"));
+
+if (serverUrlInput) serverUrlInput.value = state.serverUrl || "";
+document.getElementById("btn-save-server-url").addEventListener("click", async () => {
+  state.serverUrl = (serverUrlInput.value || "").trim();
+  saveStateLocal();
+  await detectNodeServer();
+  alert(
+    nodeServerInfo.available
+      ? `Conectado al servidor: ${nodeServerInfo.baseUrl}`
+      : "No se detectó un servidor server.js activo en esa URL."
+  );
+});
+
+// Tools modal
+const openTools = () => toolsModal.classList.remove("hidden");
+const closeTools = () => toolsModal.classList.add("hidden");
+document.getElementById("btn-tools-open").addEventListener("click", openTools);
+document.getElementById("btn-open-tools-sub").addEventListener("click", openTools);
+document.getElementById("btn-tools-close").addEventListener("click", closeTools);
+toolsModal.addEventListener("click", (e) => {
+  if (e.target === toolsModal) closeTools();
+});
+document.querySelectorAll(".tool-card").forEach((card) => {
+  card.addEventListener("click", () => {
+    promptInput.value = card.dataset.toolPrompt + " ";
+    closeTools();
+    switchTab("view-chat");
+    promptInput.focus();
+  });
+});
+
+// Firebase Auth listener
+NexusCloud.init((user) => {
+  cloudUser = user;
+  if (user) {
+    state.authenticated = true;
+    state.devMode = false;
+    attachCloudSubscriptions(user);
+  }
+  syncAuthView();
+  renderMessages();
+});
+
+if ("serviceWorker" in navigator) {
+  navigator.serviceWorker.register("sw.js").catch(() => {});
+}
+
+// Init
+applyTheme();
+syncAuthView();
+renderMessages();
+renderLibrary();
+codeEditorTextarea.value = state.studioCode || DEFAULT_STUDIO_HTML;
+detectNodeServer();

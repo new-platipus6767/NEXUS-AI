@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 110 320" width="110" height="320">
+  <defs>
+    <linearGradient id="vBlueGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#1D4ED8"/>
+      <stop offset="100%" stop-color="#3B82F6"/>
+    </linearGradient>
+    <linearGradient id="vBgGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#EFF6FF"/>
+      <stop offset="100%" stop-color="#DBEAFE"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Rectangular box framing as drawn in sketch -->
+  <rect x="7" y="7" width="96" height="306" rx="10" fill="url(#vBgGrad)" stroke="url(#vBlueGrad)" stroke-width="4.5"/>
+  <rect x="12" y="12" width="86" height="296" rx="6" fill="none" stroke="#93C5FD" stroke-width="1.2" stroke-opacity="0.6"/>
+
+  <g fill="none" stroke="url(#vBlueGrad)" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round">
+    <!-- N -->
+    <path d="M 33 58 L 33 26 L 77 58 L 77 26" />
+
+    <!-- E -->
+    <path d="M 75 76 L 35 76 L 35 108 L 75 108 M 35 92 L 67 92" />
+
+    <!-- > (top chevron) -->
+    <path d="M 38 126 L 72 142 L 38 158" />
+
+    <!-- < (bottom chevron) -->
+    <path d="M 72 176 L 38 192 L 72 208" />
+
+    <!-- U -->
+    <path d="M 35 226 L 35 246 C 35 258 75 258 75 246 L 75 226" />
+
+    <!-- S -->
+    <path d="M 73 275 C 73 267 37 266 37 277 C 37 288 73 287 73 298 C 73 308 37 307 37 298" />
+  </g>
+</svg>
