@@ -42,7 +42,8 @@ const FIREBASE_CONFIG = {
 
 const FIRESTORE_DATABASE_ID =
   "ai-studio-android-nexusai-789801b0-9ecc-42d1-a9de-3f957a35ffc7";
-const RECAPTCHA_SITE_KEY = "6LfcZzUuAAAAAMOz2yxwF9AAZkmh23SnU4gaKYhl";
+const RECAPTCHA_SITE_KEY = "6Lfcuz8sAAAAAGGa58oNVvosoHIUr3TENfwXDxDH
+";
 
 let app = null;
 let auth = null;
