@@ -32,18 +32,18 @@ import {
 
 // Configuración sincronizada con app/google-services.json y firebase_applet_config.xml
 const FIREBASE_CONFIG = {
-  apiKey: ["AIzaSyCII2eCKj7", "VBzP7a3Imu8P4JczfJZmEYF0"].join(""),
+  apiKey: ["AIzaSyACXYSe_2IL3E", "QLFoRnsKTHPS3GxHFg"].join(""),
   authDomain: "gen-lang-client-0170236143.firebaseapp.com",
   projectId: "gen-lang-client-0170236143",
   storageBucket: "gen-lang-client-0170236143.firebasestorage.app",
   messagingSenderId: "254154002667",
   appId: "1:254154002667:web:c21b0ef5771e249cdf2eae"
+
 };
 
-const FIRESTORE_DATABASE_ID =
-  "ai-studio-android-nexusai-789801b0-9ecc-42d1-a9de-3f957a35ffc7";
-const RECAPTCHA_SITE_KEY = "6Lfcuz8sAAAAAGGa58oNVvosoHIUr3TENfwXDxDH
-";
+const FIRESTORE_DATABASE_ID = "ai-studio-android-nexusai-209901b0-9ecc-43d1-a9de-3f857a25cfe7";
+
+const RECAPTCHA_SITE_KEY = "6Lfcuz8sAAAAAGGa58oNVvosoHIUr3TENfwXDxDH";
 
 let app = null;
 let auth = null;
