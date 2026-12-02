@@ -37,7 +37,7 @@ const FIREBASE_CONFIG = {
   projectId: "gen-lang-client-0170236143",
   storageBucket: "gen-lang-client-0170236143.firebasestorage.app",
   messagingSenderId: "254154002667",
-  appId: "1:254154002667:android:9e26dc7f2c654c22df2eae"
+  appId: "1:254154002667:web:c21b0ef5771e249cdf2eae"
 };
 
 const FIRESTORE_DATABASE_ID =
