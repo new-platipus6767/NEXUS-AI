@@ -1,4 +1,4 @@
-import { NexusCloud } from "./firebase-cloud.js?v=9";
+import { NexusCloud } from "./firebase-cloud.js?v=11";
 
 const STORAGE_KEY = "nexus_ai_web_state_v2";
 const GEMINI_KEY_STORAGE = "nexus_gemini_api_key";
@@ -71,24 +71,29 @@ function stripThinkingMessages(threads) {
   }));
 }
 
+function msIconHtml(name, extraClass = "ms-icon-sm") {
+  return `<span class="ms-icon ${extraClass}" aria-hidden="true">${name}</span>`;
+}
+
 function loadState() {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      if (parsed && Array.isArray(parsed.threads)) {
-        parsed.threads = stripThinkingMessages(parsed.threads);
-      }
-      return parsed;
-    }
-  } catch (_) {}
-  return {
+  const defaults = {
     authenticated: false,
     devMode: false,
     userLabel: "Usuario",
     theme: "light",
     accent: "blue",
     fontScale: 100,
+    highContrast: false,
+    forcedOffline: false,
+    sendOnEnter: true,
+    autoSaveHistory: true,
+    temperature: 0.7,
+    customSystemPrompt: "",
+    autoConvertSvg: true,
+    svgDefaultScale: 2,
+    jpegQuality: 92,
+    alertsEnabled: true,
+    accessPin: "",
     mode: "RESEARCH",
     webSearch: false,
     deepResearch: false,
@@ -97,16 +102,57 @@ function loadState() {
     threads: [],
     activeThreadId: null
   };
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && Array.isArray(parsed.threads)) {
+        parsed.threads = stripThinkingMessages(parsed.threads);
+      }
+      return { ...defaults, ...parsed };
+    }
+  } catch (_) {}
+  return defaults;
 }
 
 function saveStateLocal() {
+  const cleanThreads = state.autoSaveHistory === false ? [] : stripThinkingMessages(state.threads);
   try {
     const serializable = {
       ...state,
-      threads: stripThinkingMessages(state.threads)
+      threads: cleanThreads
     };
     localStorage.setItem(STORAGE_KEY, JSON.stringify(serializable));
-  } catch (_) {}
+  } catch (_) {
+    // Fallback if large generated PNG/JPEG data URLs hit browser localStorage quota
+    try {
+      const compactThreads = cleanThreads.map((t, tIdx) => ({
+        ...t,
+        messages: (t.messages || []).map((m, mIdx, arr) => {
+          const keepHeavy = tIdx === 0 && mIdx >= arr.length - 4;
+          if (keepHeavy) return m;
+          const compactMsg = { ...m };
+          if (Array.isArray(compactMsg.generatedImages)) {
+            compactMsg.generatedImages = compactMsg.generatedImages.map((img) => ({
+              mimeType: img.mimeType,
+              svgCode: img.svgCode,
+              autoConvertedFromSvg: img.autoConvertedFromSvg
+            }));
+          }
+          if (Array.isArray(compactMsg.attachments)) {
+            compactMsg.attachments = compactMsg.attachments.map((att) => ({
+              name: att.name,
+              type: att.type,
+              isSvgConverted: att.isSvgConverted,
+              originalSvgName: att.originalSvgName
+            }));
+          }
+          return compactMsg;
+        })
+      }));
+      localStorage.setItem(STORAGE_KEY, JSON.stringify({ ...state, threads: compactThreads }));
+    } catch (_) {}
+  }
 }
 
 function getStoredGeminiApiKey() {
@@ -339,23 +385,35 @@ function updateApiKeyUi() {
 function updateSyncStatusUi() {
   updateApiKeyUi();
   const hasKey = hasAnyGeminiApiKey();
-  if (cloudUser) {
-    syncBadge.textContent = hasKey ? "☁️ Cloud + Gemini" : "☁️ Cloud (Falta Key)";
+  const summaryEl = document.getElementById("settings-account-summary");
+  if (state.forcedOffline) {
+    syncBadge.innerHTML = `${msIconHtml("cloud_off")}<span>Modo Offline</span>`;
+    syncBadge.className = "status-badge online";
+    googleAccountLabel.textContent = "Sin conexión forzada (trabajando solo en local)";
+    cloudStatusDetail.textContent = "El modo sin conexión está activado. No se envían peticiones externas.";
+    librarySyncSubtitle.textContent = "Modo Offline: guardado localmente en tu navegador.";
+    document.getElementById("btn-connect-google").textContent = "Modo Offline activo";
+  } else if (cloudUser) {
+    syncBadge.innerHTML = hasKey
+      ? `${msIconHtml("cloud_done")}<span>Cloud + Gemini</span>`
+      : `${msIconHtml("cloud_done")}<span>Cloud (Falta Key)</span>`;
     syncBadge.className = "status-badge online";
     googleAccountLabel.textContent = `Google: ${cloudUser.email || cloudUser.displayName}`;
     cloudStatusDetail.textContent =
       "Conectado a Cloud Firestore para sincronizar tus chats y proyectos. El chat usa tus API Keys de Gemini directas.";
     librarySyncSubtitle.textContent = "Sincronizado en tiempo real con Firebase Cloud Firestore.";
-    document.getElementById("btn-connect-google").textContent = "Conectado ✓";
+    document.getElementById("btn-connect-google").textContent = "Conectado";
   } else if (nodeServerInfo.available) {
-    syncBadge.textContent = "🖥️ Servidor Node";
+    syncBadge.innerHTML = `${msIconHtml("dns")}<span>Servidor Node</span>`;
     syncBadge.className = "status-badge online";
     googleAccountLabel.textContent = "Sin cuenta Google (usando servidor Node)";
     cloudStatusDetail.textContent = `Conectado al servidor backend (${nodeServerInfo.baseUrl}).`;
     librarySyncSubtitle.textContent = "Guardado en el servidor backend.";
     document.getElementById("btn-connect-google").textContent = "Conectar con Google";
   } else {
-    syncBadge.textContent = hasKey ? "✦ Gemini Directo" : "⚠️ Falta API Key";
+    syncBadge.innerHTML = hasKey
+      ? `${msIconHtml("auto_awesome")}<span>Gemini Directo</span>`
+      : `${msIconHtml("key")}<span>Falta API Key</span>`;
     syncBadge.className = "status-badge online";
     googleAccountLabel.textContent = "Modo local (opcional: conecta Google para sincronizar)";
     cloudStatusDetail.textContent =
@@ -363,23 +421,73 @@ function updateSyncStatusUi() {
     librarySyncSubtitle.textContent = "Guardado localmente en tu navegador.";
     document.getElementById("btn-connect-google").textContent = "Conectar con Google";
   }
+  if (summaryEl) {
+    summaryEl.textContent = cloudUser
+      ? `Cuenta conectada: ${cloudUser.email || cloudUser.displayName} · Sincronización activa`
+      : "Modo Developer / Local activo · Configuración guardada en este navegador.";
+  }
+}
+
+function getEffectiveThemeMode() {
+  if (state.theme === "system") {
+    return window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+  }
+  return state.theme || "light";
 }
 
 function applyTheme() {
-  document.documentElement.setAttribute("data-theme", state.theme || "light");
+  document.documentElement.setAttribute("data-theme", getEffectiveThemeMode());
   document.documentElement.setAttribute("data-accent", state.accent || "blue");
+  document.documentElement.setAttribute("data-contrast", state.highContrast ? "high" : "normal");
   document.documentElement.style.setProperty("--font-scale", ((state.fontScale || 100) / 100).toString());
 
   document.querySelectorAll("[data-theme-set]").forEach((b) => {
-    b.classList.toggle("active", b.dataset.themeSet === state.theme);
+    b.classList.toggle("active", b.dataset.themeSet === (state.theme || "light"));
   });
   document.querySelectorAll("[data-accent-set]").forEach((b) => {
-    b.classList.toggle("active", b.dataset.accentSet === state.accent);
+    b.classList.toggle("active", b.dataset.accentSet === (state.accent || "blue"));
   });
+  document.querySelectorAll(".font-preset-btn").forEach((b) => {
+    b.classList.toggle("active", Math.abs(Number(b.dataset.fontPreset) - (state.fontScale || 100)) < 5);
+  });
+
   const range = document.getElementById("font-scale-range");
   const val = document.getElementById("font-scale-val");
   if (range) range.value = state.fontScale || 100;
   if (val) val.textContent = `${state.fontScale || 100}%`;
+
+  const syncSettingsInputs = () => {
+    const chkOffline = document.getElementById("toggle-forced-offline");
+    const chkEnter = document.getElementById("toggle-send-on-enter");
+    const chkAutoSave = document.getElementById("toggle-autosave-history");
+    const chkHighContrast = document.getElementById("toggle-high-contrast");
+    const chkAutoSvg = document.getElementById("toggle-auto-svg");
+    const chkAlerts = document.getElementById("toggle-alerts-enabled");
+    const tempRange = document.getElementById("temperature-range");
+    const tempVal = document.getElementById("temp-val");
+    const sysPromptEl = document.getElementById("custom-system-prompt");
+    const svgScaleEl = document.getElementById("settings-svg-scale");
+    const modalScaleEl = document.getElementById("svg-conv-scale");
+    const jpegRange = document.getElementById("jpeg-quality-range");
+    const jpegVal = document.getElementById("jpeg-quality-val");
+
+    if (chkOffline) chkOffline.checked = Boolean(state.forcedOffline);
+    if (chkEnter) chkEnter.checked = state.sendOnEnter !== false;
+    if (chkAutoSave) chkAutoSave.checked = state.autoSaveHistory !== false;
+    if (chkHighContrast) chkHighContrast.checked = Boolean(state.highContrast);
+    if (chkAutoSvg) chkAutoSvg.checked = state.autoConvertSvg !== false;
+    if (chkAlerts) chkAlerts.checked = state.alertsEnabled !== false;
+    if (tempRange) tempRange.value = Math.round((Number(state.temperature ?? 0.7)) * 10);
+    if (tempVal) tempVal.textContent = (Number(state.temperature ?? 0.7)).toFixed(1);
+    if (sysPromptEl && sysPromptEl.value !== (state.customSystemPrompt || "")) {
+      sysPromptEl.value = state.customSystemPrompt || "";
+    }
+    if (svgScaleEl) svgScaleEl.value = String(state.svgDefaultScale || 2);
+    if (modalScaleEl) modalScaleEl.value = String(state.svgDefaultScale || 2);
+    if (jpegRange) jpegRange.value = Number(state.jpegQuality || 92);
+    if (jpegVal) jpegVal.textContent = `${Number(state.jpegQuality || 92)}%`;
+  };
+  syncSettingsInputs();
 }
 
 function syncAuthView() {
@@ -442,6 +550,15 @@ function renderStarters() {
   });
 }
 
+function triggerDownloadDataUrl(dataUrl, filename) {
+  const a = document.createElement("a");
+  a.href = dataUrl;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+}
+
 function renderAttachments() {
   if (pendingAttachments.length === 0) {
     attachmentsStrip.classList.add("hidden");
@@ -463,12 +580,38 @@ function renderAttachments() {
     nameSpan.textContent = att.name;
     chip.appendChild(nameSpan);
 
+    if (att.isSvgConverted && att.dataUrl) {
+      const badge = document.createElement("span");
+      badge.className = "chip-badge";
+      badge.textContent = "SVG→PNG/JPG";
+      chip.appendChild(badge);
+
+      const baseName = (att.originalSvgName || att.name || "imagen").replace(/\.(svg|png|jpe?g)$/i, "");
+      const dlPng = document.createElement("button");
+      dlPng.type = "button";
+      dlPng.className = "chip-dl-btn";
+      dlPng.title = "Descargar PNG convertido";
+      dlPng.innerHTML = `${msIconHtml("download")}<span>PNG</span>`;
+      dlPng.addEventListener("click", () => triggerDownloadDataUrl(att.dataUrl, `${baseName}.png`));
+      chip.appendChild(dlPng);
+
+      if (att.jpgDataUrl) {
+        const dlJpg = document.createElement("button");
+        dlJpg.type = "button";
+        dlJpg.className = "chip-dl-btn";
+        dlJpg.title = "Descargar JPEG convertido";
+        dlJpg.innerHTML = `${msIconHtml("download")}<span>JPG</span>`;
+        dlJpg.addEventListener("click", () => triggerDownloadDataUrl(att.jpgDataUrl, `${baseName}.jpg`));
+        chip.appendChild(dlJpg);
+      }
+    }
+
     const rm = document.createElement("button");
     rm.type = "button";
     rm.className = "icon-btn-sm";
     rm.style.width = "22px";
     rm.style.height = "22px";
-    rm.textContent = "✕";
+    rm.innerHTML = msIconHtml("close");
     rm.addEventListener("click", () => {
       pendingAttachments.splice(idx, 1);
       renderAttachments();
@@ -518,16 +661,18 @@ function renderMessages() {
         } else {
           const pill = document.createElement("span");
           pill.className = "msg-file-pill";
-          pill.textContent = `📎 ${att.name}`;
+          pill.innerHTML = `${msIconHtml("attach_file")}<span>${escapeHtml(att.name)}</span>`;
           attWrap.appendChild(pill);
         }
       });
       bubble.appendChild(attWrap);
     }
 
+    const renderedSvgCodes = [];
     if (Array.isArray(msg.generatedImages) && msg.generatedImages.length > 0) {
       msg.generatedImages.forEach((imgItem, idx) => {
         if (!imgItem?.dataUrl) return;
+        if (imgItem.svgCode) renderedSvgCodes.push(imgItem.svgCode.trim());
         const mediaCard = document.createElement("div");
         mediaCard.className = "generated-media-card";
         const img = document.createElement("img");
@@ -537,20 +682,52 @@ function renderMessages() {
 
         const footer = document.createElement("div");
         footer.className = "generated-media-footer";
-        footer.innerHTML = `<span>${escapeHtml(msg.modelUsed || "Gemini Image")}</span>`;
-        const dlBtn = document.createElement("button");
-        dlBtn.type = "button";
-        dlBtn.className = "btn-primary-sm";
-        dlBtn.textContent = "⬇ Descargar";
-        dlBtn.addEventListener("click", () => {
-          const a = document.createElement("a");
-          a.href = imgItem.dataUrl;
-          a.download = `nexus_imagen_${Date.now()}.png`;
-          document.body.appendChild(a);
-          a.click();
-          a.remove();
+        const label = imgItem.autoConvertedFromSvg
+          ? `${msg.modelUsed || "Gemini"} · SVG→PNG/JPG`
+          : (msg.modelUsed || "Gemini Image");
+        footer.innerHTML = `<span>${escapeHtml(label)}</span>`;
+
+        const btnGroup = document.createElement("div");
+        btnGroup.style.display = "flex";
+        btnGroup.style.gap = "6px";
+        btnGroup.style.flexWrap = "wrap";
+
+        const dlPngBtn = document.createElement("button");
+        dlPngBtn.type = "button";
+        dlPngBtn.className = "btn-primary-sm";
+        dlPngBtn.innerHTML = `${msIconHtml("download")}<span>PNG</span>`;
+        dlPngBtn.addEventListener("click", () => {
+          downloadDataUrlAsFormat(imgItem.dataUrl, "image/png", "png");
         });
-        footer.appendChild(dlBtn);
+        btnGroup.appendChild(dlPngBtn);
+
+        const dlJpgBtn = document.createElement("button");
+        dlJpgBtn.type = "button";
+        dlJpgBtn.className = "btn-primary-sm";
+        dlJpgBtn.innerHTML = `${msIconHtml("download")}<span>JPG</span>`;
+        dlJpgBtn.addEventListener("click", () => {
+          if (imgItem.jpgDataUrl) {
+            triggerDownloadDataUrl(imgItem.jpgDataUrl, `nexus_imagen_${Date.now()}.jpg`);
+          } else {
+            downloadDataUrlAsFormat(imgItem.dataUrl, "image/jpeg", "jpg");
+          }
+        });
+        btnGroup.appendChild(dlJpgBtn);
+
+        if (imgItem.svgCode) {
+          const dlSvgBtn = document.createElement("button");
+          dlSvgBtn.type = "button";
+          dlSvgBtn.className = "btn-secondary";
+          dlSvgBtn.style.padding = "4px 10px";
+          dlSvgBtn.style.fontSize = "0.78rem";
+          dlSvgBtn.innerHTML = `${msIconHtml("download")}<span>SVG</span>`;
+          dlSvgBtn.addEventListener("click", () => {
+            downloadFile(`nexus_imagen_${Date.now()}.svg`, imgItem.svgCode, "image/svg+xml");
+          });
+          btnGroup.appendChild(dlSvgBtn);
+        }
+
+        footer.appendChild(btnGroup);
         mediaCard.appendChild(footer);
         bubble.appendChild(mediaCard);
       });
@@ -566,66 +743,72 @@ function renderMessages() {
       }
       const lang = (match[1] || "html").toLowerCase();
       const code = match[2];
+      const isSvgBlock = lang === "svg" && code.includes("<svg");
+      let hasRasterCardForSvg = false;
 
-      if (lang === "svg" && code.includes("<svg")) {
-        const mediaCard = document.createElement("div");
-        mediaCard.className = "generated-media-card";
-        const stage = document.createElement("div");
-        stage.className = "generated-svg-stage";
-        try {
-          const doc = new DOMParser().parseFromString(code, "image/svg+xml");
-          const svgEl = doc.querySelector("svg");
-          if (svgEl && !doc.querySelector("parsererror")) {
-            svgEl.querySelectorAll("script, foreignObject").forEach((n) => n.remove());
-            svgEl.querySelectorAll("*").forEach((el) => {
-              [...el.attributes].forEach((attr) => {
-                if (attr.name.toLowerCase().startsWith("on")) {
-                  el.removeAttribute(attr.name);
-                }
+      if (isSvgBlock) {
+        hasRasterCardForSvg = renderedSvgCodes.length > 0;
+        if (!hasRasterCardForSvg) {
+          const mediaCard = document.createElement("div");
+          mediaCard.className = "generated-media-card";
+          const stage = document.createElement("div");
+          stage.className = "generated-svg-stage";
+          try {
+            const doc = new DOMParser().parseFromString(code, "image/svg+xml");
+            const svgEl = doc.querySelector("svg");
+            if (svgEl && !doc.querySelector("parsererror")) {
+              svgEl.querySelectorAll("script, foreignObject").forEach((n) => n.remove());
+              svgEl.querySelectorAll("*").forEach((el) => {
+                [...el.attributes].forEach((attr) => {
+                  if (attr.name.toLowerCase().startsWith("on")) {
+                    el.removeAttribute(attr.name);
+                  }
+                });
               });
+              stage.appendChild(document.importNode(svgEl, true));
+            }
+          } catch (_) {}
+
+          if (stage.children.length > 0) {
+            hasRasterCardForSvg = true;
+            mediaCard.appendChild(stage);
+            const footer = document.createElement("div");
+            footer.className = "generated-media-footer";
+            footer.innerHTML = "<span>SVG→PNG/JPG automático</span>";
+            const btnGroup = document.createElement("div");
+            btnGroup.style.display = "flex";
+            btnGroup.style.gap = "6px";
+            btnGroup.style.flexWrap = "wrap";
+
+            const dlPngBtn = document.createElement("button");
+            dlPngBtn.type = "button";
+            dlPngBtn.className = "btn-primary-sm";
+            dlPngBtn.innerHTML = `${msIconHtml("download")}<span>PNG</span>`;
+            dlPngBtn.addEventListener("click", () => downloadSvgAsRaster(code, "image/png", "png"));
+
+            const dlJpgBtn = document.createElement("button");
+            dlJpgBtn.type = "button";
+            dlJpgBtn.className = "btn-primary-sm";
+            dlJpgBtn.innerHTML = `${msIconHtml("download")}<span>JPG</span>`;
+            dlJpgBtn.addEventListener("click", () => downloadSvgAsRaster(code, "image/jpeg", "jpg"));
+
+            const dlSvgBtn = document.createElement("button");
+            dlSvgBtn.type = "button";
+            dlSvgBtn.className = "btn-secondary";
+            dlSvgBtn.style.padding = "4px 10px";
+            dlSvgBtn.style.fontSize = "0.78rem";
+            dlSvgBtn.innerHTML = `${msIconHtml("download")}<span>SVG</span>`;
+            dlSvgBtn.addEventListener("click", () => {
+              downloadFile(`nexus_imagen_${Date.now()}.svg`, code, "image/svg+xml");
             });
-            stage.appendChild(document.importNode(svgEl, true));
+
+            btnGroup.appendChild(dlPngBtn);
+            btnGroup.appendChild(dlJpgBtn);
+            btnGroup.appendChild(dlSvgBtn);
+            footer.appendChild(btnGroup);
+            mediaCard.appendChild(footer);
+            bubble.appendChild(mediaCard);
           }
-        } catch (_) {}
-
-        if (stage.children.length > 0) {
-          mediaCard.appendChild(stage);
-          const footer = document.createElement("div");
-          footer.className = "generated-media-footer";
-          footer.innerHTML = "<span>Imagen lista (PNG / JPG / SVG)</span>";
-          const btnGroup = document.createElement("div");
-          btnGroup.style.display = "flex";
-          btnGroup.style.gap = "6px";
-          btnGroup.style.flexWrap = "wrap";
-
-          const dlPngBtn = document.createElement("button");
-          dlPngBtn.type = "button";
-          dlPngBtn.className = "btn-primary-sm";
-          dlPngBtn.textContent = "⬇ PNG";
-          dlPngBtn.addEventListener("click", () => downloadSvgAsRaster(code, "image/png", "png"));
-
-          const dlJpgBtn = document.createElement("button");
-          dlJpgBtn.type = "button";
-          dlJpgBtn.className = "btn-primary-sm";
-          dlJpgBtn.textContent = "⬇ JPG";
-          dlJpgBtn.addEventListener("click", () => downloadSvgAsRaster(code, "image/jpeg", "jpg"));
-
-          const dlSvgBtn = document.createElement("button");
-          dlSvgBtn.type = "button";
-          dlSvgBtn.className = "btn-secondary";
-          dlSvgBtn.style.padding = "4px 10px";
-          dlSvgBtn.style.fontSize = "0.78rem";
-          dlSvgBtn.textContent = "⬇ SVG";
-          dlSvgBtn.addEventListener("click", () => {
-            downloadFile(`nexus_imagen_${Date.now()}.svg`, code, "image/svg+xml");
-          });
-
-          btnGroup.appendChild(dlPngBtn);
-          btnGroup.appendChild(dlJpgBtn);
-          btnGroup.appendChild(dlSvgBtn);
-          footer.appendChild(btnGroup);
-          mediaCard.appendChild(footer);
-          bubble.appendChild(mediaCard);
         }
       }
 
@@ -655,7 +838,18 @@ function renderMessages() {
       pre.textContent = code;
       card.appendChild(header);
       card.appendChild(pre);
-      bubble.appendChild(card);
+
+      if (isSvgBlock && hasRasterCardForSvg) {
+        const details = document.createElement("details");
+        details.className = "code-block-details";
+        const summary = document.createElement("summary");
+        summary.textContent = "Ver código SVG";
+        details.appendChild(summary);
+        details.appendChild(card);
+        bubble.appendChild(details);
+      } else {
+        bubble.appendChild(card);
+      }
       lastIdx = match.index + match[0].length;
     }
     if (lastIdx < content.length) {
@@ -668,7 +862,7 @@ function renderMessages() {
       const goBtn = document.createElement("button");
       goBtn.type = "button";
       goBtn.className = "btn-primary-sm";
-      goBtn.textContent = "🔑 Pegar API Key en Ajustes";
+      goBtn.innerHTML = `${msIconHtml("key")}<span>Pegar API Key en Ajustes</span>`;
       goBtn.addEventListener("click", openSettingsForApiKey);
       btnWrap.appendChild(goBtn);
       bubble.appendChild(btnWrap);
@@ -682,7 +876,7 @@ function renderMessages() {
       cancelBtn.className = "btn-secondary";
       cancelBtn.style.padding = "4px 10px";
       cancelBtn.style.fontSize = "0.78rem";
-      cancelBtn.textContent = "✕ Cancelar";
+      cancelBtn.innerHTML = `${msIconHtml("close")}<span>Cancelar</span>`;
       cancelBtn.addEventListener("click", () => {
         if (activeChatAbortController) {
           activeChatAbortController.abort("USER_CANCELLED");
@@ -716,7 +910,7 @@ function renderLibrary() {
     const card = document.createElement("div");
     card.className = "thread-card";
     const count = thr.messages?.length ?? thr.messageCount ?? 0;
-    const cloudTag = thr.fromCloud ? " · ☁️ Cloud" : nodeServerInfo.available ? " · 🖥️ Servidor" : "";
+    const cloudTag = thr.fromCloud ? " · Cloud" : nodeServerInfo.available ? " · Servidor" : "";
     card.innerHTML = `<strong>${escapeHtml(thr.title)}</strong><p class="muted-text">${count} mensajes · ${escapeHtml(
       thr.updatedAt || ""
     )}${cloudTag}</p>`;
@@ -768,48 +962,157 @@ function isImageOnlyModelId(id) {
   return /nano-banana|image|imagen/i.test(id || "");
 }
 
-function downloadSvgAsRaster(svgCode, mimeType = "image/png", ext = "png") {
-  try {
-    const doc = new DOMParser().parseFromString(svgCode, "image/svg+xml");
-    const svgEl = doc.querySelector("svg");
-    if (!svgEl) return;
-    svgEl.querySelectorAll("script, foreignObject").forEach((n) => n.remove());
-    if (!svgEl.getAttribute("xmlns")) svgEl.setAttribute("xmlns", "http://www.w3.org/2000/svg");
-    const vb = (svgEl.getAttribute("viewBox") || "").trim().split(/\s+/).map(Number);
-    const width = vb.length === 4 && vb[2] > 0 ? Math.max(1200, vb[2] * 2) : 1200;
-    const height = vb.length === 4 && vb[3] > 0 ? Math.round((width * vb[3]) / vb[2]) : 800;
-    svgEl.setAttribute("width", String(width));
-    svgEl.setAttribute("height", String(height));
-
-    const serialized = new XMLSerializer().serializeToString(svgEl);
-    const svgBlob = new Blob([serialized], { type: "image/svg+xml;charset=utf-8" });
-    const url = URL.createObjectURL(svgBlob);
-    const img = new Image();
-    img.onload = () => {
-      const canvas = document.createElement("canvas");
-      canvas.width = width;
-      canvas.height = height;
-      const ctx = canvas.getContext("2d");
-      ctx.fillStyle = "#ffffff";
-      ctx.fillRect(0, 0, width, height);
-      ctx.drawImage(img, 0, 0, width, height);
-      URL.revokeObjectURL(url);
-      const dataUrl = canvas.toDataURL(mimeType, 0.94);
-      const a = document.createElement("a");
-      a.href = dataUrl;
-      a.download = `nexus_imagen_${Date.now()}.${ext}`;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-    };
-    img.onerror = () => {
-      URL.revokeObjectURL(url);
-      downloadFile(`nexus_imagen_${Date.now()}.svg`, svgCode, "image/svg+xml");
-    };
-    img.src = url;
-  } catch (_) {
-    downloadFile(`nexus_imagen_${Date.now()}.svg`, svgCode, "image/svg+xml");
+function extractSvgCodeBlocks(text) {
+  const results = [];
+  const fenced = /```svg\s*\n([\s\S]*?)```/gi;
+  let match;
+  while ((match = fenced.exec(text || "")) !== null) {
+    if (match[1] && match[1].includes("<svg")) {
+      results.push(match[1].trim());
+    }
   }
+  if (results.length === 0) {
+    const inline = /<svg\b[^>]*>[\s\S]*?<\/svg>/gi;
+    while ((match = inline.exec(text || "")) !== null) {
+      results.push(match[0].trim());
+    }
+  }
+  return results;
+}
+
+function sanitizeSvgMarkup(svgCode, { scale = 2 } = {}) {
+  const trimmed = String(svgCode || "").trim();
+  const svgStart = trimmed.search(/<svg[\s>]/i);
+  const rawSvg = svgStart >= 0 ? trimmed.slice(svgStart) : trimmed;
+  const doc = new DOMParser().parseFromString(rawSvg, "image/svg+xml");
+  const svgEl = doc.querySelector("svg");
+  if (!svgEl || doc.querySelector("parsererror")) return null;
+
+  svgEl.querySelectorAll("script, foreignObject").forEach((n) => n.remove());
+  svgEl.querySelectorAll("*").forEach((el) => {
+    [...el.attributes].forEach((attr) => {
+      const n = attr.name.toLowerCase();
+      if (n.startsWith("on")) el.removeAttribute(attr.name);
+      if ((n === "href" || n === "xlink:href") && /^\s*javascript:/i.test(attr.value || "")) {
+        el.removeAttribute(attr.name);
+      }
+    });
+  });
+
+  if (!svgEl.getAttribute("xmlns")) {
+    svgEl.setAttribute("xmlns", "http://www.w3.org/2000/svg");
+  }
+
+  const vb = (svgEl.getAttribute("viewBox") || "")
+    .trim()
+    .split(/[\s,]+/)
+    .map(Number);
+  const attrW = parseFloat(svgEl.getAttribute("width") || "");
+  const attrH = parseFloat(svgEl.getAttribute("height") || "");
+
+  let baseW = vb.length === 4 && vb[2] > 0 ? vb[2] : Number.isFinite(attrW) && attrW > 0 ? attrW : 800;
+  let baseH = vb.length === 4 && vb[3] > 0 ? vb[3] : Number.isFinite(attrH) && attrH > 0 ? attrH : 500;
+
+  if (vb.length !== 4 || !(vb[2] > 0 && vb[3] > 0)) {
+    svgEl.setAttribute("viewBox", `0 0 ${baseW} ${baseH}`);
+  }
+
+  const safeScale = Math.max(1, Math.min(4, Number(scale) || 2));
+  let width = Math.round(baseW * safeScale);
+  let height = Math.round(baseH * safeScale);
+  const maxDim = 4096;
+  if (width > maxDim || height > maxDim) {
+    const ratio = maxDim / Math.max(width, height);
+    width = Math.max(1, Math.round(width * ratio));
+    height = Math.max(1, Math.round(height * ratio));
+  }
+
+  svgEl.setAttribute("width", String(width));
+  svgEl.setAttribute("height", String(height));
+
+  const cleanSvg = new XMLSerializer().serializeToString(svgEl);
+  return { cleanSvg, width, height };
+}
+
+function convertSvgToRaster(svgCode, { scale = 2, quality = 0.92 } = {}) {
+  return new Promise((resolve) => {
+    try {
+      const prepared = sanitizeSvgMarkup(svgCode, { scale });
+      if (!prepared) {
+        resolve(null);
+        return;
+      }
+      const { cleanSvg, width, height } = prepared;
+      const svgBlob = new Blob([cleanSvg], { type: "image/svg+xml;charset=utf-8" });
+      const url = URL.createObjectURL(svgBlob);
+      const img = new Image();
+      img.onload = () => {
+        try {
+          const canvas = document.createElement("canvas");
+          canvas.width = width;
+          canvas.height = height;
+          const ctx = canvas.getContext("2d");
+          ctx.clearRect(0, 0, width, height);
+          ctx.drawImage(img, 0, 0, width, height);
+          const pngDataUrl = canvas.toDataURL("image/png");
+
+          ctx.globalCompositeOperation = "destination-over";
+          ctx.fillStyle = "#ffffff";
+          ctx.fillRect(0, 0, width, height);
+          ctx.globalCompositeOperation = "source-over";
+          const jpgDataUrl = canvas.toDataURL("image/jpeg", quality);
+
+          URL.revokeObjectURL(url);
+          resolve({ pngDataUrl, jpgDataUrl, width, height, cleanSvg });
+        } catch (_) {
+          URL.revokeObjectURL(url);
+          resolve(null);
+        }
+      };
+      img.onerror = () => {
+        URL.revokeObjectURL(url);
+        resolve(null);
+      };
+      img.src = url;
+    } catch (_) {
+      resolve(null);
+    }
+  });
+}
+
+function downloadDataUrlAsFormat(dataUrl, mimeType = "image/png", ext = "png", baseName = "") {
+  const stamp = baseName ? baseName.replace(/\.[a-z0-9]+$/i, "") : `nexus_imagen_${Date.now()}`;
+  const isTargetPng = mimeType === "image/png" && dataUrl.startsWith("data:image/png");
+  const isTargetJpg = mimeType === "image/jpeg" && dataUrl.startsWith("data:image/jpeg");
+  if (isTargetPng || isTargetJpg) {
+    triggerDownloadDataUrl(dataUrl, `${stamp}.${ext}`);
+    return;
+  }
+  const img = new Image();
+  img.onload = () => {
+    const canvas = document.createElement("canvas");
+    canvas.width = img.naturalWidth || 1024;
+    canvas.height = img.naturalHeight || 1024;
+    const ctx = canvas.getContext("2d");
+    if (mimeType === "image/jpeg") {
+      ctx.fillStyle = "#ffffff";
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+    }
+    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+    triggerDownloadDataUrl(canvas.toDataURL(mimeType, 0.93), `${stamp}.${ext}`);
+  };
+  img.onerror = () => triggerDownloadDataUrl(dataUrl, `${stamp}.${ext}`);
+  img.src = dataUrl;
+}
+
+async function downloadSvgAsRaster(svgCode, mimeType = "image/png", ext = "png") {
+  const res = await convertSvgToRaster(svgCode, { scale: 2 });
+  if (!res) {
+    downloadFile(`nexus_imagen_${Date.now()}.svg`, svgCode, "image/svg+xml");
+    return;
+  }
+  const url = mimeType === "image/jpeg" ? res.jpgDataUrl : res.pngDataUrl;
+  triggerDownloadDataUrl(url, `nexus_imagen_${Date.now()}.${ext}`);
 }
 
 function formatModelDisplayName(modelId, rawDisplayName) {
@@ -1065,7 +1368,7 @@ async function tryGenerateRasterImage({ apiKeys, promptText, attachments, signal
     for (const model of imageCandidates.slice(0, 2)) {
       if (signal?.aborted) break;
       onProgress?.(
-        `🎨 Generando imagen con ${model}${apiKeys.length > 1 ? ` (Key #${kIdx + 1})` : ""}...`
+        `Generando imagen con ${model}${apiKeys.length > 1 ? ` (Key #${kIdx + 1})` : ""}...`
       );
       const attempt = await sendGeminiGenerateRequest({ apiKey, model, baseBody: imageBody, signal });
       if (attempt.ok) {
@@ -1134,13 +1437,17 @@ async function callOfficialGeminiRest({
 
   const initialModel = resolveOfficialGeminiModel(modelId);
 
-  const systemInstructionText = wantsImage
+  const baseInstruction = wantsImage
     ? "Eres NE><US AI Illustrator. La API gratuita no permite modelos raster directos (cuota 0), así que crea una ilustración vectorial detallada, colorida y bien dibujada en SVG válido dentro de un bloque ```svg (con viewBox='0 0 800 500' y fondo completo). Sé breve fuera del bloque: explica en 1 frase que ya puede descargarla directamente en PNG, JPG o SVG."
     : mode === "CODE"
     ? "Eres NE><US AI Architect. Responde en español y entrega código web completo y funcional dentro de bloques ```html."
     : mode === "DATA"
     ? "Eres NE><US AI Data Analyst. Analiza datos con claridad, tablas y métricas clave en español."
     : "Eres NE><US AI, un asistente experto. Responde con claridad y rigor técnico en el idioma del usuario.";
+  const customExtra = (state.customSystemPrompt || "").trim();
+  const systemInstructionText = customExtra
+    ? `${baseInstruction}\n\nInstrucciones personalizadas del usuario: ${customExtra}`
+    : baseInstruction;
 
   const contents = [];
   if (Array.isArray(history) && history.length > 0) {
@@ -1191,7 +1498,10 @@ async function callOfficialGeminiRest({
     system_instruction: {
       parts: [{ text: systemInstructionText }]
     },
-    contents
+    contents,
+    generationConfig: {
+      temperature: Number(state.temperature ?? 0.7)
+    }
   };
 
   if (!wantsImage && (state.webSearch || state.deepResearch)) {
@@ -1206,8 +1516,8 @@ async function callOfficialGeminiRest({
     const keyTag = apiKeys.length > 1 ? ` · Key #${kIdx + 1}` : "";
     onProgress?.(
       wantsImage
-        ? `🎨 Creando ilustración (PNG/JPG/SVG) con ${usedModel}${keyTag}...`
-        : `⏳ Consultando a ${usedModel}${keyTag}...`
+        ? `Creando ilustración (PNG/JPG/SVG) con ${usedModel}${keyTag}...`
+        : `Consultando a ${usedModel}${keyTag}...`
     );
 
     let attempt = await sendGeminiGenerateRequest({ apiKey: activeKey, model: usedModel, baseBody, signal });
@@ -1231,7 +1541,7 @@ async function callOfficialGeminiRest({
 
         for (const candidate of candidates.slice(0, 3)) {
           if (signal?.aborted) break;
-          onProgress?.(`⏳ ${usedModel} ocupado, cambiando a ${candidate}${keyTag}...`);
+          onProgress?.(`${usedModel} ocupado, cambiando a ${candidate}${keyTag}...`);
           const retry = await sendGeminiGenerateRequest({ apiKey: activeKey, model: candidate, baseBody, signal });
           if (retry.ok) {
             attempt = retry;
@@ -1288,7 +1598,31 @@ async function callOfficialGeminiRest({
     );
   }
 
-  return { text, modelUsed: usedModel };
+  const svgBlocks = state.autoConvertSvg === false ? [] : extractSvgCodeBlocks(text);
+  const autoConvertedImages = [];
+  if (svgBlocks.length > 0) {
+    onProgress?.("Convirtiendo SVG a PNG y JPEG...");
+    const scale = Number(state.svgDefaultScale || 2);
+    const quality = Number(state.jpegQuality || 92) / 100;
+    for (const rawSvg of svgBlocks.slice(0, 3)) {
+      const converted = await convertSvgToRaster(rawSvg, { scale, quality });
+      if (converted) {
+        autoConvertedImages.push({
+          mimeType: "image/png",
+          dataUrl: converted.pngDataUrl,
+          jpgDataUrl: converted.jpgDataUrl,
+          svgCode: converted.cleanSvg,
+          autoConvertedFromSvg: true
+        });
+      }
+    }
+  }
+
+  return {
+    text,
+    generatedImages: autoConvertedImages.length > 0 ? autoConvertedImages : undefined,
+    modelUsed: usedModel
+  };
 }
 
 async function queryGeminiDirectOrNode(promptText, attachments, history, options = {}) {
@@ -1408,6 +1742,17 @@ async function sendCurrentPrompt() {
   saveStateLocal();
   renderMessages();
 
+  if (state.forcedOffline) {
+    thread.messages.push({
+      id: `msg_err_${Date.now()}`,
+      role: "assistant",
+      content: "El Modo Sin Conexión está activado en Ajustes. Desactívalo para consultar a Gemini o sincronizar en la nube."
+    });
+    saveStateLocal();
+    renderMessages();
+    return;
+  }
+
   // If there is no API key yet (and no Node proxy), guide the user cleanly without any App Check error
   if (!hasAnyGeminiApiKey() && !(nodeServerInfo.available && nodeServerInfo.serverAiReady)) {
     thread.messages.push({
@@ -1415,8 +1760,8 @@ async function sendCurrentPrompt() {
       role: "assistant",
       needsApiKey: true,
       content:
-        "🔑 Aún no has configurado tu API Key de Gemini.\n\n" +
-        "Ve a Ajustes (\"Ajustes & Servidor\") y pega tu API Key de Google AI Studio. " +
+        "Aún no has configurado tu API Key de Gemini.\n\n" +
+        "Ve a Ajustes y pega tu API Key de Google AI Studio. " +
         "Se guardará en localStorage y el chat funcionará directamente en GitHub Pages."
     });
     saveStateLocal();
@@ -1438,7 +1783,7 @@ async function sendCurrentPrompt() {
   const thinkingMsg = {
     id: thinkingId,
     role: "assistant",
-    content: "⏳ Consultando a Gemini..."
+    content: "Consultando a Gemini..."
   };
   thread.messages.push(thinkingMsg);
   renderMessages();
@@ -1487,7 +1832,7 @@ async function sendCurrentPrompt() {
             role: "assistant",
             needsApiKey: isMissingKey,
             content: isMissingKey
-              ? "🔑 Falta tu API Key de Gemini. Pégala en Ajustes → Ajustes & Servidor para continuar."
+              ? "Falta tu API Key de Gemini. Pégala en Ajustes para continuar."
               : `No se pudo obtener respuesta de Gemini (${rawMsg}). Verifica tu conexión o API Key en Ajustes.`
           }
     );
@@ -1498,10 +1843,54 @@ async function sendCurrentPrompt() {
   }
 }
 
+async function attachSvgMarkupAsRaster(svgText, sourceName = `imagen_${Date.now()}.svg`) {
+  if (state.autoConvertSvg === false) {
+    pendingAttachments.push({
+      name: sourceName,
+      type: "image/svg+xml",
+      dataUrl: null,
+      textContent: svgText
+    });
+    renderAttachments();
+    return;
+  }
+  const scale = Number(state.svgDefaultScale || 2);
+  const quality = Number(state.jpegQuality || 92) / 100;
+  const converted = await convertSvgToRaster(svgText, { scale, quality });
+  if (converted) {
+    const pngName = sourceName.replace(/\.svg$/i, "") + ".png";
+    pendingAttachments.push({
+      name: pngName,
+      type: "image/png",
+      dataUrl: converted.pngDataUrl,
+      jpgDataUrl: converted.jpgDataUrl,
+      svgCode: converted.cleanSvg,
+      originalSvgName: sourceName,
+      isSvgConverted: true,
+      textContent: null
+    });
+  } else {
+    pendingAttachments.push({
+      name: sourceName,
+      type: "image/svg+xml",
+      dataUrl: null,
+      textContent: svgText
+    });
+  }
+  renderAttachments();
+}
+
 function handleFiles(fileList) {
   Array.from(fileList || []).forEach((file) => {
+    const isSvg =
+      (file.type || "").toLowerCase() === "image/svg+xml" ||
+      /\.svg$/i.test(file.name || "");
     const reader = new FileReader();
-    reader.onload = () => {
+    reader.onload = async () => {
+      if (isSvg && typeof reader.result === "string") {
+        await attachSvgMarkupAsRaster(reader.result, file.name || `vector_${Date.now()}.svg`);
+        return;
+      }
       const isImage = (file.type || "").startsWith("image/");
       pendingAttachments.push({
         name: file.name,
@@ -1511,7 +1900,7 @@ function handleFiles(fileList) {
       });
       renderAttachments();
     };
-    if ((file.type || "").startsWith("image/")) {
+    if (!isSvg && (file.type || "").startsWith("image/")) {
       reader.readAsDataURL(file);
     } else {
       reader.readAsText(file);
@@ -1614,6 +2003,14 @@ document.getElementById("btn-enter-google").addEventListener("click", handleGoog
 document.getElementById("btn-connect-google").addEventListener("click", handleGoogleLogin);
 
 document.getElementById("btn-enter-dev").addEventListener("click", () => {
+  const expectedPin = (state.accessPin || "").trim();
+  const enteredPin = (document.getElementById("access-code-input")?.value || "").trim();
+  if (expectedPin && enteredPin !== expectedPin) {
+    authErrorBanner.textContent = "Código de acceso incorrecto.";
+    authErrorBanner.classList.remove("hidden");
+    return;
+  }
+  authErrorBanner.classList.add("hidden");
   state.authenticated = true;
   state.devMode = true;
   saveStateLocal();
@@ -1666,7 +2063,7 @@ document.getElementById("btn-deep-research").addEventListener("click", (e) => {
 
 document.getElementById("btn-send").addEventListener("click", sendCurrentPrompt);
 promptInput.addEventListener("keydown", (e) => {
-  if (e.key === "Enter" && !e.shiftKey) {
+  if (e.key === "Enter" && !e.shiftKey && state.sendOnEnter !== false) {
     e.preventDefault();
     sendCurrentPrompt();
   }
@@ -1674,6 +2071,37 @@ promptInput.addEventListener("keydown", (e) => {
 
 document.getElementById("btn-attach-file").addEventListener("click", () => document.getElementById("file-input").click());
 document.getElementById("btn-attach-image").addEventListener("click", () => document.getElementById("image-input").click());
+document.getElementById("btn-paste-clipboard")?.addEventListener("click", async () => {
+  try {
+    if (navigator.clipboard?.read) {
+      const items = await navigator.clipboard.read();
+      const files = [];
+      for (const item of items) {
+        const imgType = item.types.find((t) => t.startsWith("image/"));
+        if (imgType) {
+          const blob = await item.getType(imgType);
+          const ext = imgType.includes("svg") ? "svg" : (imgType.split("/")[1] || "png");
+          files.push(new File([blob], `pegado_${Date.now()}.${ext}`, { type: imgType }));
+        }
+      }
+      if (files.length > 0) {
+        handleFiles(files);
+        return;
+      }
+    }
+    if (navigator.clipboard?.readText) {
+      const txt = (await navigator.clipboard.readText() || "").trim();
+      if (/^(?:<\?xml[\s\S]*?\?>\s*)?<svg[\s>][\s\S]*<\/svg>$/i.test(txt)) {
+        await attachSvgMarkupAsRaster(txt, `svg_pegado_${Date.now()}.svg`);
+      } else if (txt) {
+        promptInput.value = (promptInput.value ? promptInput.value + "\n" : "") + txt;
+        promptInput.focus();
+      }
+    }
+  } catch (_) {
+    alert("Usa Ctrl+V para pegar imágenes o texto directamente en el chat.");
+  }
+});
 document.getElementById("file-input").addEventListener("change", (e) => {
   handleFiles(e.target.files);
   e.target.value = "";
@@ -1716,7 +2144,7 @@ function extractFilesFromClipboard(clipboardData) {
   return collected;
 }
 
-window.addEventListener("paste", (e) => {
+window.addEventListener("paste", async (e) => {
   if (!state.authenticated && !cloudUser) return;
   const target = e.target;
   const isSettingsOrStudioInput =
@@ -1725,13 +2153,25 @@ window.addEventListener("paste", (e) => {
       target.id === "gemini-api-key-input" ||
       target.id === "gemini-api-key2-input" ||
       target.id === "gemini-endpoint-input" ||
-      target.id === "server-url-input");
+      target.id === "server-url-input" ||
+      target.id === "svg-conv-code-input");
   if (isSettingsOrStudioInput) return;
 
   const files = extractFilesFromClipboard(e.clipboardData);
   if (files.length > 0) {
     e.preventDefault();
     handleFiles(files);
+    if (!document.getElementById("view-chat").classList.contains("active")) {
+      switchTab("view-chat");
+    }
+    promptInput?.focus();
+    return;
+  }
+
+  const pastedText = (e.clipboardData?.getData("text/plain") || "").trim();
+  if (/^(?:<\?xml[\s\S]*?\?>\s*)?<svg[\s>][\s\S]*<\/svg>$/i.test(pastedText)) {
+    e.preventDefault();
+    await attachSvgMarkupAsRaster(pastedText, `svg_pegado_${Date.now()}.svg`);
     if (!document.getElementById("view-chat").classList.contains("active")) {
       switchTab("view-chat");
     }
@@ -1780,6 +2220,8 @@ voiceBtn.addEventListener("click", () => {
   recognition.onstart = () => {
     isListening = true;
     voiceBtn.classList.add("listening");
+    const icon = voiceBtn.querySelector(".ms-icon");
+    if (icon) icon.textContent = "stop";
   };
   recognition.onresult = (event) => {
     const transcript = event.results?.[0]?.[0]?.transcript || "";
@@ -1788,6 +2230,8 @@ voiceBtn.addEventListener("click", () => {
   recognition.onend = () => {
     isListening = false;
     voiceBtn.classList.remove("listening");
+    const icon = voiceBtn.querySelector(".ms-icon");
+    if (icon) icon.textContent = "mic";
   };
   recognition.start();
 });
@@ -1838,10 +2282,27 @@ document.getElementById("btn-studio-download").addEventListener("click", () => {
   downloadFile("nexus_studio_app.html", codeEditorTextarea.value || DEFAULT_STUDIO_HTML);
 });
 
-// Settings controls — Gemini API Key (saved directly in localStorage)
-document.getElementById("btn-toggle-key-vis")?.addEventListener("click", () => {
+// Settings controls — General, Gemini API Keys, SVG, Accessibility, Privacy
+document.getElementById("toggle-forced-offline")?.addEventListener("change", (e) => {
+  state.forcedOffline = e.target.checked;
+  saveStateLocal();
+  updateSyncStatusUi();
+});
+document.getElementById("toggle-send-on-enter")?.addEventListener("change", (e) => {
+  state.sendOnEnter = e.target.checked;
+  saveStateLocal();
+});
+document.getElementById("toggle-autosave-history")?.addEventListener("change", (e) => {
+  state.autoSaveHistory = e.target.checked;
+  saveStateLocal();
+});
+
+document.getElementById("btn-toggle-key-vis")?.addEventListener("click", (e) => {
   if (!geminiApiKeyInput) return;
-  geminiApiKeyInput.type = geminiApiKeyInput.type === "password" ? "text" : "password";
+  const show = geminiApiKeyInput.type === "password";
+  geminiApiKeyInput.type = show ? "text" : "password";
+  const icon = e.currentTarget.querySelector(".ms-icon");
+  if (icon) icon.textContent = show ? "visibility_off" : "visibility";
 });
 
 document.getElementById("btn-save-gemini-key")?.addEventListener("click", async () => {
@@ -1857,9 +2318,12 @@ document.getElementById("btn-save-gemini-key")?.addEventListener("click", async 
   alert("API Key principal guardada en localStorage.");
 });
 
-document.getElementById("btn-toggle-key2-vis")?.addEventListener("click", () => {
+document.getElementById("btn-toggle-key2-vis")?.addEventListener("click", (e) => {
   if (!geminiApiKey2Input) return;
-  geminiApiKey2Input.type = geminiApiKey2Input.type === "password" ? "text" : "password";
+  const show = geminiApiKey2Input.type === "password";
+  geminiApiKey2Input.type = show ? "text" : "password";
+  const icon = e.currentTarget.querySelector(".ms-icon");
+  if (icon) icon.textContent = show ? "visibility_off" : "visibility";
 });
 
 document.getElementById("btn-save-gemini-key2")?.addEventListener("click", async () => {
@@ -1916,6 +2380,37 @@ btnClearGeminiKey2?.addEventListener("click", () => {
   updateSyncStatusUi();
 });
 
+document.getElementById("temperature-range")?.addEventListener("input", (e) => {
+  state.temperature = Number(e.target.value) / 10;
+  saveStateLocal();
+  const tv = document.getElementById("temp-val");
+  if (tv) tv.textContent = state.temperature.toFixed(1);
+});
+
+document.getElementById("btn-save-system-prompt")?.addEventListener("click", () => {
+  state.customSystemPrompt = (document.getElementById("custom-system-prompt")?.value || "").trim();
+  saveStateLocal();
+  alert("Instrucciones personalizadas guardadas.");
+});
+
+document.getElementById("toggle-auto-svg")?.addEventListener("change", (e) => {
+  state.autoConvertSvg = e.target.checked;
+  saveStateLocal();
+});
+document.getElementById("settings-svg-scale")?.addEventListener("change", (e) => {
+  state.svgDefaultScale = Number(e.target.value || 2);
+  saveStateLocal();
+  const modalScale = document.getElementById("svg-conv-scale");
+  if (modalScale) modalScale.value = String(state.svgDefaultScale);
+});
+document.getElementById("jpeg-quality-range")?.addEventListener("input", (e) => {
+  state.jpegQuality = Number(e.target.value || 92);
+  saveStateLocal();
+  const jv = document.getElementById("jpeg-quality-val");
+  if (jv) jv.textContent = `${state.jpegQuality}%`;
+});
+document.getElementById("btn-settings-open-svg")?.addEventListener("click", () => openSvgConverter());
+
 document.querySelectorAll("[data-theme-set]").forEach((btn) => {
   btn.addEventListener("click", () => {
     state.theme = btn.dataset.themeSet;
@@ -1931,12 +2426,54 @@ document.querySelectorAll("[data-accent-set]").forEach((btn) => {
     applyTheme();
   });
 });
+document.getElementById("toggle-high-contrast")?.addEventListener("change", (e) => {
+  state.highContrast = e.target.checked;
+  saveStateLocal();
+  applyTheme();
+});
 document.getElementById("font-scale-range").addEventListener("input", (e) => {
   state.fontScale = Number(e.target.value);
   saveStateLocal();
   applyTheme();
 });
+document.querySelectorAll(".font-preset-btn").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    state.fontScale = Number(btn.dataset.fontPreset || 100);
+    saveStateLocal();
+    applyTheme();
+  });
+});
 document.getElementById("btn-quick-theme").addEventListener("click", () => switchTab("view-settings"));
+
+document.getElementById("toggle-alerts-enabled")?.addEventListener("change", (e) => {
+  state.alertsEnabled = e.target.checked;
+  saveStateLocal();
+});
+document.getElementById("btn-save-access-pin")?.addEventListener("click", () => {
+  const pin = (document.getElementById("access-pin-input")?.value || "").trim();
+  state.accessPin = pin;
+  saveStateLocal();
+  alert(pin ? "Código de acceso local guardado." : "Código de acceso local eliminado.");
+});
+document.getElementById("btn-export-chats-json")?.addEventListener("click", () => {
+  downloadFile(
+    `nexus_chats_backup_${Date.now()}.json`,
+    JSON.stringify({ exportedAt: new Date().toISOString(), threads: state.threads }, null, 2),
+    "application/json"
+  );
+});
+document.getElementById("btn-clear-all-history")?.addEventListener("click", () => {
+  if (!confirm("¿Borrar todo el historial local de conversaciones?")) return;
+  state.threads = [];
+  state.activeThreadId = null;
+  saveStateLocal();
+  renderMessages();
+  renderLibrary();
+});
+
+window.matchMedia?.("(prefers-color-scheme: dark)")?.addEventListener("change", () => {
+  if (state.theme === "system") applyTheme();
+});
 
 if (serverUrlInput) serverUrlInput.value = state.serverUrl || "";
 document.getElementById("btn-save-server-url").addEventListener("click", async () => {
@@ -1960,12 +2497,118 @@ toolsModal.addEventListener("click", (e) => {
   if (e.target === toolsModal) closeTools();
 });
 document.querySelectorAll(".tool-card").forEach((card) => {
+  if (!card.dataset.toolPrompt) return;
   card.addEventListener("click", () => {
     promptInput.value = card.dataset.toolPrompt + " ";
     closeTools();
     switchTab("view-chat");
     promptInput.focus();
   });
+});
+
+// Automatic SVG -> PNG / JPEG Converter Modal
+const svgConvModal = document.getElementById("svg-converter-modal");
+const svgConvFileInput = document.getElementById("svg-conv-file-input");
+const svgConvScaleSelect = document.getElementById("svg-conv-scale");
+const svgConvAutoFormat = document.getElementById("svg-conv-auto-format");
+const svgConvCodeInput = document.getElementById("svg-conv-code-input");
+const svgConvResult = document.getElementById("svg-conv-result");
+const svgConvPreviewImg = document.getElementById("svg-conv-preview-img");
+const svgConvDims = document.getElementById("svg-conv-dims");
+
+let currentSvgConvOutput = null;
+let currentSvgConvName = "imagen";
+
+function openSvgConverter() {
+  closeTools();
+  svgConvModal?.classList.remove("hidden");
+}
+
+function closeSvgConverter() {
+  svgConvModal?.classList.add("hidden");
+}
+
+async function runSvgModalConversion({ autoDownload = false } = {}) {
+  const code = (svgConvCodeInput?.value || "").trim();
+  if (!code || !code.includes("<svg")) {
+    currentSvgConvOutput = null;
+    svgConvResult?.classList.add("hidden");
+    return;
+  }
+  const scale = Number(svgConvScaleSelect?.value || 2);
+  const res = await convertSvgToRaster(code, { scale });
+  if (!res) {
+    currentSvgConvOutput = null;
+    svgConvResult?.classList.add("hidden");
+    if (svgConvDims) svgConvDims.textContent = "SVG inválido";
+    return;
+  }
+  currentSvgConvOutput = res;
+  if (svgConvPreviewImg) svgConvPreviewImg.src = res.pngDataUrl;
+  if (svgConvDims) svgConvDims.textContent = `${res.width} × ${res.height} px · PNG & JPEG listos`;
+  svgConvResult?.classList.remove("hidden");
+
+  if (autoDownload) {
+    const mode = svgConvAutoFormat?.value || "preview";
+    if (mode === "png") {
+      triggerDownloadDataUrl(res.pngDataUrl, `${currentSvgConvName}.png`);
+    } else if (mode === "jpeg") {
+      triggerDownloadDataUrl(res.jpgDataUrl, `${currentSvgConvName}.jpg`);
+    }
+  }
+}
+
+document.getElementById("btn-open-svg-converter")?.addEventListener("click", openSvgConverter);
+document.getElementById("btn-svg-conv-close")?.addEventListener("click", closeSvgConverter);
+svgConvModal?.addEventListener("click", (e) => {
+  if (e.target === svgConvModal) closeSvgConverter();
+});
+document.getElementById("btn-svg-conv-pick")?.addEventListener("click", () => svgConvFileInput?.click());
+svgConvFileInput?.addEventListener("change", (e) => {
+  const file = e.target.files?.[0];
+  if (!file) return;
+  currentSvgConvName = (file.name || "imagen").replace(/\.svg$/i, "") || "imagen";
+  const reader = new FileReader();
+  reader.onload = () => {
+    if (typeof reader.result === "string" && svgConvCodeInput) {
+      svgConvCodeInput.value = reader.result;
+      runSvgModalConversion({ autoDownload: true });
+    }
+  };
+  reader.readAsText(file);
+  e.target.value = "";
+});
+svgConvCodeInput?.addEventListener("input", () => runSvgModalConversion({ autoDownload: false }));
+svgConvCodeInput?.addEventListener("paste", () => {
+  setTimeout(() => runSvgModalConversion({ autoDownload: true }), 20);
+});
+svgConvScaleSelect?.addEventListener("change", () => runSvgModalConversion({ autoDownload: false }));
+document.getElementById("btn-svg-conv-dl-png")?.addEventListener("click", () => {
+  if (currentSvgConvOutput?.pngDataUrl) {
+    triggerDownloadDataUrl(currentSvgConvOutput.pngDataUrl, `${currentSvgConvName}.png`);
+  }
+});
+document.getElementById("btn-svg-conv-dl-jpg")?.addEventListener("click", () => {
+  if (currentSvgConvOutput?.jpgDataUrl) {
+    triggerDownloadDataUrl(currentSvgConvOutput.jpgDataUrl, `${currentSvgConvName}.jpg`);
+  }
+});
+document.getElementById("btn-svg-conv-attach")?.addEventListener("click", () => {
+  if (!currentSvgConvOutput) return;
+  pendingAttachments.push({
+    name: `${currentSvgConvName}.png`,
+    type: "image/png",
+    dataUrl: currentSvgConvOutput.pngDataUrl,
+    jpgDataUrl: currentSvgConvOutput.jpgDataUrl,
+    svgCode: currentSvgConvOutput.cleanSvg,
+    originalSvgName: `${currentSvgConvName}.svg`,
+    isSvgConverted: true,
+    textContent: null
+  });
+  renderAttachments();
+  closeSvgConverter();
+  switchTab("view-chat");
+  promptInput?.focus();
 });
 
 // Firebase Auth listener (solo Auth + Firestore opcional, sin App Check ni Firebase AI)
