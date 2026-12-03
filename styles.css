@@ -1033,3 +1033,48 @@ html[data-theme="dark"] .liquid-glass-dock::before {
 .tool-card:hover {
   border-color: var(--primary);
 }
+
+.generated-media-card {
+  margin-top: 10px;
+  border-radius: 18px;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  background: var(--surface-strong);
+  box-shadow: 0 8px 24px rgba(15, 23, 42, 0.08);
+}
+
+.generated-media-card img {
+  display: block;
+  width: 100%;
+  max-width: 420px;
+  height: auto;
+  object-fit: contain;
+  background: #f8fafc;
+}
+
+.generated-svg-stage {
+  padding: 12px;
+  background: #ffffff;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  max-width: 440px;
+}
+
+.generated-svg-stage svg {
+  width: 100%;
+  max-width: 380px;
+  height: auto;
+  border-radius: 12px;
+}
+
+.generated-media-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  border-top: 1px solid var(--border);
+  font-size: 0.78rem;
+  color: var(--text-muted);
+}

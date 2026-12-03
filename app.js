@@ -1,4 +1,4 @@
-import { NexusCloud } from "./firebase-cloud.js?v=6";
+import { NexusCloud } from "./firebase-cloud.js?v=7";
 
 const STORAGE_KEY = "nexus_ai_web_state_v2";
 const GEMINI_KEY_STORAGE = "nexus_gemini_api_key";
@@ -451,6 +451,37 @@ function renderMessages() {
       bubble.appendChild(attWrap);
     }
 
+    if (Array.isArray(msg.generatedImages) && msg.generatedImages.length > 0) {
+      msg.generatedImages.forEach((imgItem, idx) => {
+        if (!imgItem?.dataUrl) return;
+        const mediaCard = document.createElement("div");
+        mediaCard.className = "generated-media-card";
+        const img = document.createElement("img");
+        img.src = imgItem.dataUrl;
+        img.alt = `Imagen generada ${idx + 1}`;
+        mediaCard.appendChild(img);
+
+        const footer = document.createElement("div");
+        footer.className = "generated-media-footer";
+        footer.innerHTML = `<span>${escapeHtml(msg.modelUsed || "Gemini Image")}</span>`;
+        const dlBtn = document.createElement("button");
+        dlBtn.type = "button";
+        dlBtn.className = "btn-primary-sm";
+        dlBtn.textContent = "⬇ Descargar";
+        dlBtn.addEventListener("click", () => {
+          const a = document.createElement("a");
+          a.href = imgItem.dataUrl;
+          a.download = `nexus_imagen_${Date.now()}.png`;
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+        });
+        footer.appendChild(dlBtn);
+        mediaCard.appendChild(footer);
+        bubble.appendChild(mediaCard);
+      });
+    }
+
     const codeRegex = /```(\w+)?\n([\s\S]*?)```/g;
     let lastIdx = 0;
     let match;
@@ -459,8 +490,48 @@ function renderMessages() {
       if (match.index > lastIdx) {
         bubble.appendChild(document.createTextNode(content.slice(lastIdx, match.index)));
       }
-      const lang = match[1] || "html";
+      const lang = (match[1] || "html").toLowerCase();
       const code = match[2];
+
+      if (lang === "svg" && code.includes("<svg")) {
+        const mediaCard = document.createElement("div");
+        mediaCard.className = "generated-media-card";
+        const stage = document.createElement("div");
+        stage.className = "generated-svg-stage";
+        try {
+          const doc = new DOMParser().parseFromString(code, "image/svg+xml");
+          const svgEl = doc.querySelector("svg");
+          if (svgEl && !doc.querySelector("parsererror")) {
+            svgEl.querySelectorAll("script, foreignObject").forEach((n) => n.remove());
+            svgEl.querySelectorAll("*").forEach((el) => {
+              [...el.attributes].forEach((attr) => {
+                if (attr.name.toLowerCase().startsWith("on")) {
+                  el.removeAttribute(attr.name);
+                }
+              });
+            });
+            stage.appendChild(document.importNode(svgEl, true));
+          }
+        } catch (_) {}
+
+        if (stage.children.length > 0) {
+          mediaCard.appendChild(stage);
+          const footer = document.createElement("div");
+          footer.className = "generated-media-footer";
+          footer.innerHTML = "<span>Ilustración SVG</span>";
+          const dlSvgBtn = document.createElement("button");
+          dlSvgBtn.type = "button";
+          dlSvgBtn.className = "btn-primary-sm";
+          dlSvgBtn.textContent = "⬇ Descargar SVG";
+          dlSvgBtn.addEventListener("click", () => {
+            downloadFile(`nexus_ilustracion_${Date.now()}.svg`, code, "image/svg+xml");
+          });
+          footer.appendChild(dlSvgBtn);
+          mediaCard.appendChild(footer);
+          bubble.appendChild(mediaCard);
+        }
+      }
+
       const card = document.createElement("div");
       card.className = "code-block-card";
 
@@ -473,8 +544,10 @@ function renderMessages() {
       openBtn.className = "btn-primary-sm";
       openBtn.textContent = "Abrir en Studio";
       openBtn.addEventListener("click", () => {
-        state.studioCode = code;
-        codeEditorTextarea.value = code;
+        state.studioCode = lang === "svg"
+          ? `<!DOCTYPE html><html lang="es"><body style="margin:0;min-height:100vh;display:grid;place-items:center;background:#f8fafc;">${code}</body></html>`
+          : code;
+        codeEditorTextarea.value = state.studioCode;
         saveStateLocal();
         switchTab("view-studio");
         updateStudioPreview();
@@ -576,14 +649,26 @@ function escapeHtml(str) {
 const DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite";
 const FALLBACK_GEMINI_MODELS = [
   "gemini-3.5-flash-lite",
-  "gemini-3.8-flash",
   "gemini-3-flash",
+  "gemini-3.8-flash",
   "gemini-3-flash-preview",
   "gemini-2.5-flash-lite",
-  "gemini-2.5-flash"
+  "gemini-2.5-flash",
+  "gemini-2.0-flash"
+];
+const FALLBACK_IMAGE_MODELS = [
+  "gemini-2.5-flash-image",
+  "gemini-2.0-flash-exp-image-generation",
+  "gemini-3.1-flash-image-preview",
+  "gemini-nano-banana-2.1"
 ];
 
 let cachedAvailableModels = [];
+let cachedImageModels = [];
+
+function isImageOnlyModelId(id) {
+  return /nano-banana|image|imagen/i.test(id || "");
+}
 
 function formatModelDisplayName(modelId, rawDisplayName) {
   if (rawDisplayName && /^Gemini\s+/i.test(rawDisplayName)) {
@@ -640,7 +725,9 @@ async function fetchWithTimeout(url, options = {}, timeoutMs = 18000, externalSi
     return await fetch(url, { ...options, signal: controller.signal });
   } catch (err) {
     if (timedOut) {
-      throw new Error(`Tiempo de espera agotado (${Math.round(timeoutMs / 1000)}s) al conectar con Gemini.`);
+      const timeoutErr = new Error(`Tiempo de espera agotado (${Math.round(timeoutMs / 1000)}s) al conectar con Gemini.`);
+      timeoutErr.code = "TIMEOUT";
+      throw timeoutErr;
     }
     if (externalSignal?.aborted) {
       const cancelErr = new Error("Solicitud cancelada.");
@@ -667,40 +754,45 @@ async function fetchAvailableGeminiModels(apiKey) {
     if (!res.ok) return [];
     const data = await res.json();
     const rawModels = Array.isArray(data?.models) ? data.models : [];
-    const usable = rawModels
-      .filter((m) => {
-        const methods = m?.supportedGenerationMethods || [];
-        const id = (m?.name || "").replace(/^models\//, "");
-        return (
-          methods.includes("generateContent") &&
-          id.startsWith("gemini-") &&
-          !/embedding|aqa|imagen|veo|tts|native-audio|robotics|computer-use|deep-research/i.test(id)
-        );
-      })
-      .map((m) => {
-        const id = m.name.replace(/^models\//, "");
-        return {
+
+    const imgList = [];
+    const chatList = [];
+
+    rawModels.forEach((m) => {
+      const methods = m?.supportedGenerationMethods || [];
+      const id = (m?.name || "").replace(/^models\//, "");
+      if (!methods.includes("generateContent") || !id.startsWith("gemini-")) return;
+      if (/embedding|aqa|veo|tts|native-audio|live|robotics|computer-use|deep-research/i.test(id)) return;
+
+      if (isImageOnlyModelId(id)) {
+        imgList.push(id);
+      } else {
+        chatList.push({
           id,
           label: formatModelDisplayName(id, m.displayName)
-        };
-      });
+        });
+      }
+    });
 
-    if (usable.length > 0) {
-      // Prioritize newer 3.x models first
+    if (imgList.length > 0) {
+      cachedImageModels = imgList;
+    }
+
+    if (chatList.length > 0) {
       const preferredOrder = (id) => {
         const idx = FALLBACK_GEMINI_MODELS.indexOf(id);
         if (idx >= 0) return idx;
-        if (id.startsWith("gemini-3.8")) return 10;
-        if (id.startsWith("gemini-3.5")) return 11;
+        if (id.startsWith("gemini-3.5")) return 10;
+        if (id.startsWith("gemini-3.8")) return 11;
         if (id.startsWith("gemini-3")) return 12;
         if (id.startsWith("gemini-2.5")) return 20;
         return 30;
       };
-      usable.sort((a, b) => preferredOrder(a.id) - preferredOrder(b.id));
-      cachedAvailableModels = usable;
-      populateModelSelect(usable);
+      chatList.sort((a, b) => preferredOrder(a.id) - preferredOrder(b.id));
+      cachedAvailableModels = chatList;
+      populateModelSelect(chatList);
     }
-    return usable;
+    return chatList;
   } catch (_) {
     return [];
   }
@@ -708,23 +800,48 @@ async function fetchAvailableGeminiModels(apiKey) {
 
 function resolveOfficialGeminiModel(selectedId) {
   const clean = (selectedId || "").replace(/^models\//, "").trim();
-  if (clean && /^gemini-[a-z0-9._-]+$/i.test(clean)) return clean;
+  if (clean && /^gemini-[a-z0-9._-]+$/i.test(clean) && !isImageOnlyModelId(clean)) {
+    return clean;
+  }
   return DEFAULT_GEMINI_MODEL;
 }
 
 function extractSuggestedReplacementModel(errMsg, currentModel) {
   const matches = [...String(errMsg || "").matchAll(/models\/([a-z0-9._-]+)/gi)].map((m) => m[1]);
-  return matches.find((id) => id && id !== currentModel) || null;
+  return matches.find((id) => id && id !== currentModel && !isImageOnlyModelId(id)) || null;
 }
 
-function isModelUnavailableError(status, errMsg) {
+function isRetryableModelError(status, errMsg) {
   const msg = String(errMsg || "").toLowerCase();
   return (
     status === 404 ||
+    status === 429 ||
+    status === 500 ||
+    status === 503 ||
     msg.includes("no longer available") ||
     msg.includes("not found") ||
     msg.includes("is not supported for generatecontent") ||
-    msg.includes("deprecated")
+    msg.includes("deprecated") ||
+    msg.includes("high demand") ||
+    msg.includes("overloaded") ||
+    msg.includes("unavailable") ||
+    msg.includes("try again later") ||
+    msg.includes("quota") ||
+    msg.includes("limit: 0") ||
+    msg.includes("resource_exhausted")
+  );
+}
+
+function isImageGenerationIntent(mode, promptText, attachments) {
+  if (Array.isArray(attachments) && attachments.some((a) => a.type?.startsWith("image/"))) {
+    // When user attaches an image, treat as vision analysis unless explicitly asking to generate a new image
+    return /(genera|crea|dibuja|hazme|edita).{0,25}(imagen|foto|ilustraci[oó]n|dibujo|avatar|logo)/i.test(
+      promptText || ""
+    );
+  }
+  if (mode === "IMAGE") return true;
+  return /^\s*(hazme|crea|genera|dibuja|pinta|dise[ñn]a)\s+(una?\s+)?(imagen|foto|dibujo|ilustraci[oó]n|icono|logo|p[oó]ster|wallpaper)/i.test(
+    promptText || ""
   );
 }
 
@@ -734,21 +851,8 @@ async function sendGeminiGenerateRequest({ apiKey, model, baseBody, signal }) {
   )}:generateContent?key=${encodeURIComponent(apiKey)}`;
 
   const bodyCopy = JSON.parse(JSON.stringify(baseBody));
-  let res = await fetchWithTimeout(
-    endpoint,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(bodyCopy)
-    },
-    18000,
-    signal
-  );
-
-  // Fallback without search tool if a key/model combination rejects tools
-  if (!res.ok && bodyCopy.tools) {
-    delete bodyCopy.tools;
-    res = await fetchWithTimeout(
+  try {
+    let res = await fetchWithTimeout(
       endpoint,
       {
         method: "POST",
@@ -758,10 +862,89 @@ async function sendGeminiGenerateRequest({ apiKey, model, baseBody, signal }) {
       18000,
       signal
     );
+
+    // Fallback without search tool if a key/model combination rejects tools
+    if (!res.ok && bodyCopy.tools) {
+      delete bodyCopy.tools;
+      res = await fetchWithTimeout(
+        endpoint,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(bodyCopy)
+        },
+        18000,
+        signal
+      );
+    }
+
+    const data = await res.json().catch(() => ({}));
+    return { ok: res.ok, status: res.status, data };
+  } catch (err) {
+    if (err?.code === "USER_CANCELLED") throw err;
+    return {
+      ok: false,
+      status: 504,
+      data: { error: { message: err?.message || "Tiempo de espera agotado" } }
+    };
+  }
+}
+
+async function tryGenerateRasterImage({ apiKey, promptText, attachments, signal, onProgress }) {
+  if (cachedImageModels.length === 0) {
+    await fetchAvailableGeminiModels(apiKey);
+  }
+  const imageCandidates = [...cachedImageModels, ...FALLBACK_IMAGE_MODELS].filter(
+    (id, idx, arr) => id && arr.indexOf(id) === idx
+  );
+
+  const imgParts = [{ text: promptText || "Crea una ilustración detallada y moderna." }];
+  for (const att of attachments || []) {
+    if (att.dataUrl && att.type && att.type.startsWith("image/")) {
+      const base64 = att.dataUrl.split(",")[1];
+      if (base64) {
+        imgParts.push({ inline_data: { mime_type: att.type, data: base64 } });
+      }
+    }
   }
 
-  const data = await res.json().catch(() => ({}));
-  return { ok: res.ok, status: res.status, data };
+  const imageBody = {
+    contents: [{ role: "user", parts: imgParts }],
+    generationConfig: {
+      responseModalities: ["TEXT", "IMAGE"]
+    }
+  };
+
+  for (const model of imageCandidates.slice(0, 3)) {
+    if (signal?.aborted) break;
+    onProgress?.(`🎨 Generando imagen con ${model}...`);
+    const attempt = await sendGeminiGenerateRequest({ apiKey, model, baseBody: imageBody, signal });
+    if (attempt.ok) {
+      const parts = attempt.data?.candidates?.[0]?.content?.parts || [];
+      const generatedImages = [];
+      const textNotes = [];
+      parts.forEach((p) => {
+        const inline = p.inlineData || p.inline_data;
+        if (inline?.data) {
+          const mime = inline.mimeType || inline.mime_type || "image/png";
+          generatedImages.push({
+            mimeType: mime,
+            dataUrl: `data:${mime};base64,${inline.data}`
+          });
+        } else if (p.text) {
+          textNotes.push(p.text);
+        }
+      });
+      if (generatedImages.length > 0) {
+        return {
+          text: textNotes.join("\n").trim() || `Imagen generada con ${model}:`,
+          generatedImages,
+          modelUsed: model
+        };
+      }
+    }
+  }
+  return null;
 }
 
 async function callOfficialGeminiRest({
@@ -774,14 +957,30 @@ async function callOfficialGeminiRest({
   signal,
   onProgress
 }) {
+  const wantsImage = isImageGenerationIntent(mode, promptText, attachments);
+
+  if (wantsImage) {
+    const rasterResult = await tryGenerateRasterImage({
+      apiKey,
+      promptText,
+      attachments,
+      signal,
+      onProgress
+    });
+    if (rasterResult) {
+      return rasterResult;
+    }
+  }
+
   const initialModel = resolveOfficialGeminiModel(modelId);
 
-  const systemInstructionText =
-    mode === "CODE"
-      ? "Eres NE><US AI Architect. Responde en español y entrega código web completo y funcional dentro de bloques ```html."
-      : mode === "DATA"
-      ? "Eres NE><US AI Data Analyst. Analiza datos con claridad, tablas y métricas clave en español."
-      : "Eres NE><US AI, un asistente experto. Responde con claridad y rigor técnico en el idioma del usuario.";
+  const systemInstructionText = wantsImage
+    ? "Eres NE><US AI Illustrator. El usuario pidió una imagen y la cuota gratuita de modelos raster está limitada, así que genera una ilustración vectorial detallada, colorida y profesional en SVG válido dentro de un bloque ```svg (con viewBox='0 0 600 400' y formas claras). Añade una breve frase en español indicando que es una ilustración SVG lista para descargar o abrir en Studio."
+    : mode === "CODE"
+    ? "Eres NE><US AI Architect. Responde en español y entrega código web completo y funcional dentro de bloques ```html."
+    : mode === "DATA"
+    ? "Eres NE><US AI Data Analyst. Analiza datos con claridad, tablas y métricas clave en español."
+    : "Eres NE><US AI, un asistente experto. Responde con claridad y rigor técnico en el idioma del usuario.";
 
   const contents = [];
   if (Array.isArray(history) && history.length > 0) {
@@ -835,17 +1034,21 @@ async function callOfficialGeminiRest({
     contents
   };
 
-  if (state.webSearch || state.deepResearch) {
+  if (!wantsImage && (state.webSearch || state.deepResearch)) {
     baseBody.tools = [{ google_search: {} }];
   }
 
   let usedModel = initialModel;
-  onProgress?.(`⏳ Consultando a ${usedModel}...`);
+  onProgress?.(
+    wantsImage
+      ? `🎨 Cuota gratuita de imagen agotada; creando ilustración SVG con ${usedModel}...`
+      : `⏳ Consultando a ${usedModel}...`
+  );
   let attempt = await sendGeminiGenerateRequest({ apiKey, model: usedModel, baseBody, signal });
 
   if (!attempt.ok) {
     const firstErrMsg = attempt.data?.error?.message || `HTTP ${attempt.status}`;
-    if (isModelUnavailableError(attempt.status, firstErrMsg)) {
+    if (isRetryableModelError(attempt.status, firstErrMsg)) {
       const suggested = extractSuggestedReplacementModel(firstErrMsg, usedModel);
       const discovered =
         cachedAvailableModels.length > 0
@@ -856,11 +1059,13 @@ async function callOfficialGeminiRest({
         suggested,
         ...discovered,
         ...FALLBACK_GEMINI_MODELS
-      ].filter((id, idx, arr) => id && id !== usedModel && arr.indexOf(id) === idx);
+      ].filter(
+        (id, idx, arr) => id && id !== usedModel && !isImageOnlyModelId(id) && arr.indexOf(id) === idx
+      );
 
-      for (const candidate of candidates.slice(0, 2)) {
+      for (const candidate of candidates.slice(0, 4)) {
         if (signal?.aborted) break;
-        onProgress?.(`⏳ Probando modelo ${candidate}...`);
+        onProgress?.(`⏳ ${usedModel} ocupado, cambiando a ${candidate}...`);
         const retry = await sendGeminiGenerateRequest({ apiKey, model: candidate, baseBody, signal });
         if (retry.ok) {
           attempt = retry;
@@ -1080,6 +1285,7 @@ async function sendCurrentPrompt() {
       id: `msg_a_${Date.now()}`,
       role: "assistant",
       content: result.text,
+      generatedImages: result.generatedImages || undefined,
       modelUsed: result.modelUsed
     };
     replaceThinkingMessage(targetThreadId, thinkingId, aiMsg);
