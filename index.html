@@ -5,9 +5,9 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="theme-color" content="#EFF6FF" />
   <title>NE&gt;&lt;US AI · Web Workspace</title>
-  <link rel="manifest" href="manifest.webmanifest?v=5" />
+  <link rel="manifest" href="manifest.webmanifest?v=6" />
   <link rel="icon" type="image/svg+xml" href="assets/nexus_logo.svg" />
-  <link rel="stylesheet" href="styles.css?v=5" />
+  <link rel="stylesheet" href="styles.css?v=6" />
   <script>
     (function () {
       try {
@@ -19,8 +19,8 @@
                   caches.keys().then(function (keys) {
                     return Promise.all(keys.map(function (k) { return caches.delete(k); }));
                   }).finally(function () {
-                    if (!sessionStorage.getItem("nexus_sw_purged_v5")) {
-                      sessionStorage.setItem("nexus_sw_purged_v5", "1");
+                    if (!sessionStorage.getItem("nexus_sw_purged_v6")) {
+                      sessionStorage.setItem("nexus_sw_purged_v6", "1");
                       window.location.reload();
                     }
                   });
@@ -394,7 +394,7 @@
     </div>
   </div>
 
-  <script type="module" src="firebase-cloud.js?v=5"></script>
-  <script type="module" src="app.js?v=5"></script>
+  <script type="module" src="firebase-cloud.js?v=6"></script>
+  <script type="module" src="app.js?v=6"></script>
 </body>
 </html>

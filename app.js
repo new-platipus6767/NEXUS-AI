@@ -1,4 +1,4 @@
-import { NexusCloud } from "./firebase-cloud.js?v=5";
+import { NexusCloud } from "./firebase-cloud.js?v=6";
 
 const STORAGE_KEY = "nexus_ai_web_state_v2";
 const GEMINI_KEY_STORAGE = "nexus_gemini_api_key";
@@ -57,10 +57,28 @@ let cloudUser = null;
 let unsubscribeCloudThreads = null;
 let nodeServerInfo = { available: false, serverAiReady: false, baseUrl: "" };
 
+let activeChatAbortController = null;
+
+function stripThinkingMessages(threads) {
+  if (!Array.isArray(threads)) return [];
+  return threads.map((t) => ({
+    ...t,
+    messages: Array.isArray(t.messages)
+      ? t.messages.filter((m) => m && !String(m.id || "").startsWith("msg_thinking_"))
+      : []
+  }));
+}
+
 function loadState() {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
-    if (raw) return JSON.parse(raw);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && Array.isArray(parsed.threads)) {
+        parsed.threads = stripThinkingMessages(parsed.threads);
+      }
+      return parsed;
+    }
   } catch (_) {}
   return {
     authenticated: false,
@@ -81,7 +99,11 @@ function loadState() {
 
 function saveStateLocal() {
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+    const serializable = {
+      ...state,
+      threads: stripThinkingMessages(state.threads)
+    };
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(serializable));
   } catch (_) {}
 }
 
@@ -482,6 +504,26 @@ function renderMessages() {
       bubble.appendChild(btnWrap);
     }
 
+    if (String(msg.id || "").startsWith("msg_thinking_")) {
+      const cancelWrap = document.createElement("div");
+      cancelWrap.style.marginTop = "8px";
+      const cancelBtn = document.createElement("button");
+      cancelBtn.type = "button";
+      cancelBtn.className = "btn-secondary";
+      cancelBtn.style.padding = "4px 10px";
+      cancelBtn.style.fontSize = "0.78rem";
+      cancelBtn.textContent = "✕ Cancelar";
+      cancelBtn.addEventListener("click", () => {
+        if (activeChatAbortController) {
+          activeChatAbortController.abort("USER_CANCELLED");
+        } else {
+          replaceThinkingMessage(thread.id, msg.id, null);
+        }
+      });
+      cancelWrap.appendChild(cancelBtn);
+      bubble.appendChild(cancelWrap);
+    }
+
     row.appendChild(bubble);
     messagesList.appendChild(row);
   });
@@ -576,11 +618,51 @@ function populateModelSelect(modelsList) {
   }
 }
 
+async function fetchWithTimeout(url, options = {}, timeoutMs = 18000, externalSignal = null) {
+  const controller = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort("TIMEOUT");
+  }, timeoutMs);
+
+  const onExternalAbort = () => controller.abort(externalSignal?.reason || "USER_CANCELLED");
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      clearTimeout(timer);
+      controller.abort(externalSignal.reason || "USER_CANCELLED");
+    } else {
+      externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+  }
+
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } catch (err) {
+    if (timedOut) {
+      throw new Error(`Tiempo de espera agotado (${Math.round(timeoutMs / 1000)}s) al conectar con Gemini.`);
+    }
+    if (externalSignal?.aborted) {
+      const cancelErr = new Error("Solicitud cancelada.");
+      cancelErr.code = "USER_CANCELLED";
+      throw cancelErr;
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+    if (externalSignal) {
+      externalSignal.removeEventListener("abort", onExternalAbort);
+    }
+  }
+}
+
 async function fetchAvailableGeminiModels(apiKey) {
   if (!apiKey) return [];
   try {
-    const res = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models?pageSize=100&key=${encodeURIComponent(apiKey)}`
+    const res = await fetchWithTimeout(
+      `https://generativelanguage.googleapis.com/v1beta/models?pageSize=100&key=${encodeURIComponent(apiKey)}`,
+      {},
+      8000
     );
     if (!res.ok) return [];
     const data = await res.json();
@@ -592,7 +674,7 @@ async function fetchAvailableGeminiModels(apiKey) {
         return (
           methods.includes("generateContent") &&
           id.startsWith("gemini-") &&
-          !/embedding|aqa|imagen|veo|tts|native-audio|robotics|computer-use/i.test(id)
+          !/embedding|aqa|imagen|veo|tts|native-audio|robotics|computer-use|deep-research/i.test(id)
         );
       })
       .map((m) => {
@@ -646,33 +728,52 @@ function isModelUnavailableError(status, errMsg) {
   );
 }
 
-async function sendGeminiGenerateRequest({ apiKey, model, baseBody }) {
+async function sendGeminiGenerateRequest({ apiKey, model, baseBody, signal }) {
   const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
     model
   )}:generateContent?key=${encodeURIComponent(apiKey)}`;
 
   const bodyCopy = JSON.parse(JSON.stringify(baseBody));
-  let res = await fetch(endpoint, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(bodyCopy)
-  });
+  let res = await fetchWithTimeout(
+    endpoint,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(bodyCopy)
+    },
+    18000,
+    signal
+  );
 
   // Fallback without search tool if a key/model combination rejects tools
   if (!res.ok && bodyCopy.tools) {
     delete bodyCopy.tools;
-    res = await fetch(endpoint, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(bodyCopy)
-    });
+    res = await fetchWithTimeout(
+      endpoint,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(bodyCopy)
+      },
+      18000,
+      signal
+    );
   }
 
   const data = await res.json().catch(() => ({}));
   return { ok: res.ok, status: res.status, data };
 }
 
-async function callOfficialGeminiRest({ apiKey, modelId, mode, promptText, attachments, history }) {
+async function callOfficialGeminiRest({
+  apiKey,
+  modelId,
+  mode,
+  promptText,
+  attachments,
+  history,
+  signal,
+  onProgress
+}) {
   const initialModel = resolveOfficialGeminiModel(modelId);
 
   const systemInstructionText =
@@ -685,7 +786,13 @@ async function callOfficialGeminiRest({ apiKey, modelId, mode, promptText, attac
   const contents = [];
   if (Array.isArray(history) && history.length > 0) {
     history
-      .filter((m) => m && !m.needsApiKey && !String(m.id || "").startsWith("msg_err_"))
+      .filter(
+        (m) =>
+          m &&
+          !m.needsApiKey &&
+          !String(m.id || "").startsWith("msg_err_") &&
+          !String(m.id || "").startsWith("msg_thinking_")
+      )
       .slice(-10)
       .forEach((m) => {
         contents.push({
@@ -733,7 +840,8 @@ async function callOfficialGeminiRest({ apiKey, modelId, mode, promptText, attac
   }
 
   let usedModel = initialModel;
-  let attempt = await sendGeminiGenerateRequest({ apiKey, model: usedModel, baseBody });
+  onProgress?.(`⏳ Consultando a ${usedModel}...`);
+  let attempt = await sendGeminiGenerateRequest({ apiKey, model: usedModel, baseBody, signal });
 
   if (!attempt.ok) {
     const firstErrMsg = attempt.data?.error?.message || `HTTP ${attempt.status}`;
@@ -750,8 +858,10 @@ async function callOfficialGeminiRest({ apiKey, modelId, mode, promptText, attac
         ...FALLBACK_GEMINI_MODELS
       ].filter((id, idx, arr) => id && id !== usedModel && arr.indexOf(id) === idx);
 
-      for (const candidate of candidates.slice(0, 4)) {
-        const retry = await sendGeminiGenerateRequest({ apiKey, model: candidate, baseBody });
+      for (const candidate of candidates.slice(0, 2)) {
+        if (signal?.aborted) break;
+        onProgress?.(`⏳ Probando modelo ${candidate}...`);
+        const retry = await sendGeminiGenerateRequest({ apiKey, model: candidate, baseBody, signal });
         if (retry.ok) {
           attempt = retry;
           usedModel = candidate;
@@ -779,9 +889,10 @@ async function callOfficialGeminiRest({ apiKey, modelId, mode, promptText, attac
     throw new Error(errMsg);
   }
 
-  const parts = attempt.data?.candidates?.[0]?.content?.parts || [];
+  const candidate0 = attempt.data?.candidates?.[0];
+  const parts = candidate0?.content?.parts || [];
   let text = parts.map((p) => p.text || "").join("").trim();
-  const groundingChunks = attempt.data?.candidates?.[0]?.groundingMetadata?.groundingChunks || [];
+  const groundingChunks = candidate0?.groundingMetadata?.groundingChunks || [];
   if (groundingChunks.length > 0) {
     const links = groundingChunks
       .map((c) => c?.web)
@@ -794,13 +905,18 @@ async function callOfficialGeminiRest({ apiKey, modelId, mode, promptText, attac
   }
 
   if (!text) {
-    throw new Error("El modelo no devolvió texto.");
+    const finishReason = candidate0?.finishReason || attempt.data?.promptFeedback?.blockReason;
+    throw new Error(
+      finishReason
+        ? `Gemini no devolvió texto (motivo: ${finishReason}).`
+        : "El modelo no devolvió texto."
+    );
   }
 
   return { text, modelUsed: usedModel };
 }
 
-async function queryGeminiDirectOrNode(promptText, attachments, history) {
+async function queryGeminiDirectOrNode(promptText, attachments, history, options = {}) {
   const modelId = document.getElementById("model-select")?.value || state.selectedModel || DEFAULT_GEMINI_MODEL;
   const apiKey = getStoredGeminiApiKey();
 
@@ -812,23 +928,30 @@ async function queryGeminiDirectOrNode(promptText, attachments, history) {
       mode: state.mode,
       promptText,
       attachments,
-      history
+      history,
+      signal: options.signal,
+      onProgress: options.onProgress
     });
   }
 
   // 2. Optional Node backend proxy if explicitly running & configured
   if (nodeServerInfo.available && nodeServerInfo.serverAiReady) {
-    const res = await fetch(`${nodeServerInfo.baseUrl}/api/ai/chat`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        promptText,
-        mode: state.mode,
-        model: modelId,
-        attachments,
-        history
-      })
-    });
+    const res = await fetchWithTimeout(
+      `${nodeServerInfo.baseUrl}/api/ai/chat`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          promptText,
+          mode: state.mode,
+          model: modelId,
+          attachments,
+          history
+        })
+      },
+      20000,
+      options.signal
+    );
     if (res.ok) {
       return await res.json();
     }
@@ -848,9 +971,43 @@ function openSettingsForApiKey() {
   }, 80);
 }
 
+function resolveThreadById(threadId) {
+  return state.threads.find((t) => t.id === threadId) || null;
+}
+
+function replaceThinkingMessage(threadId, thinkingId, replacementMsg) {
+  const targets = state.threads.filter((t) => t.id === threadId);
+  targets.forEach((t) => {
+    if (!Array.isArray(t.messages)) t.messages = [];
+    t.messages = t.messages.filter((m) => m && m.id !== thinkingId);
+    if (replacementMsg) {
+      t.messages.push(replacementMsg);
+      t.updatedAt = new Date().toLocaleString();
+    }
+  });
+  saveStateLocal();
+  renderMessages();
+  renderLibrary();
+}
+
+function updateThinkingProgress(threadId, thinkingId, statusText) {
+  const t = resolveThreadById(threadId);
+  if (!t || !Array.isArray(t.messages)) return;
+  const m = t.messages.find((msg) => msg && msg.id === thinkingId);
+  if (m) {
+    m.content = statusText;
+    renderMessages();
+  }
+}
+
 async function sendCurrentPrompt() {
   const text = promptInput.value.trim();
   if (!text && pendingAttachments.length === 0) return;
+
+  if (activeChatAbortController) {
+    activeChatAbortController.abort("SUPERSEDED");
+    activeChatAbortController = null;
+  }
 
   const attachmentsCopy = [...pendingAttachments];
   pendingAttachments = [];
@@ -858,7 +1015,11 @@ async function sendCurrentPrompt() {
   promptInput.value = "";
 
   const thread = ensureThread(text || attachmentsCopy[0]?.name);
+  const targetThreadId = thread.id;
   if (!Array.isArray(thread.messages)) thread.messages = [];
+
+  // Clean out any leftover stale thinking messages before adding the new message
+  thread.messages = thread.messages.filter((m) => m && !String(m.id || "").startsWith("msg_thinking_"));
 
   const userMsg = {
     id: `msg_u_${Date.now()}`,
@@ -898,51 +1059,66 @@ async function sendCurrentPrompt() {
   }
   pushThreadToNodeServer(thread);
 
+  const thinkingId = `msg_thinking_${Date.now()}`;
   const thinkingMsg = {
-    id: `msg_thinking_${Date.now()}`,
+    id: thinkingId,
     role: "assistant",
     content: "⏳ Consultando a Gemini..."
   };
   thread.messages.push(thinkingMsg);
   renderMessages();
 
+  const controller = new AbortController();
+  activeChatAbortController = controller;
+
   try {
-    const result = await queryGeminiDirectOrNode(text, attachmentsCopy, historyBefore);
-    thread.messages.pop();
+    const result = await queryGeminiDirectOrNode(text, attachmentsCopy, historyBefore, {
+      signal: controller.signal,
+      onProgress: (statusText) => updateThinkingProgress(targetThreadId, thinkingId, statusText)
+    });
     const aiMsg = {
       id: `msg_a_${Date.now()}`,
       role: "assistant",
       content: result.text,
       modelUsed: result.modelUsed
     };
-    thread.messages.push(aiMsg);
-    thread.updatedAt = new Date().toLocaleString();
-    saveStateLocal();
-    renderMessages();
-    renderLibrary();
+    replaceThinkingMessage(targetThreadId, thinkingId, aiMsg);
 
+    const liveThread = resolveThreadById(targetThreadId) || thread;
     if (cloudUser) {
       NexusCloud.saveThreadAndMessage({
-        thread,
+        thread: liveThread,
         message: aiMsg,
-        totalMessages: thread.messages.length
+        totalMessages: liveThread.messages.length
       }).catch((err) => console.warn("Cloud save assistant msg error:", err));
     }
-    pushThreadToNodeServer(thread);
+    pushThreadToNodeServer(liveThread);
   } catch (err) {
-    thread.messages.pop();
     const rawMsg = String(err?.message || err || "");
     const isMissingKey = err?.code === "MISSING_GEMINI_API_KEY" || rawMsg === "MISSING_GEMINI_API_KEY";
-    thread.messages.push({
-      id: `msg_err_${Date.now()}`,
-      role: "assistant",
-      needsApiKey: isMissingKey,
-      content: isMissingKey
-        ? "🔑 Falta tu API Key de Gemini. Pégala en Ajustes → Ajustes & Servidor para continuar."
-        : `No se pudo obtener respuesta de Gemini (${rawMsg}). Verifica que tu API Key en Ajustes sea válida.`
-    });
-    saveStateLocal();
-    renderMessages();
+    const isCancelled = err?.code === "USER_CANCELLED";
+    replaceThinkingMessage(
+      targetThreadId,
+      thinkingId,
+      isCancelled
+        ? {
+            id: `msg_err_${Date.now()}`,
+            role: "assistant",
+            content: "Consulta cancelada."
+          }
+        : {
+            id: `msg_err_${Date.now()}`,
+            role: "assistant",
+            needsApiKey: isMissingKey,
+            content: isMissingKey
+              ? "🔑 Falta tu API Key de Gemini. Pégala en Ajustes → Ajustes & Servidor para continuar."
+              : `No se pudo obtener respuesta de Gemini (${rawMsg}). Verifica tu conexión o API Key en Ajustes.`
+          }
+    );
+  } finally {
+    if (activeChatAbortController === controller) {
+      activeChatAbortController = null;
+    }
   }
 }
 
@@ -1030,10 +1206,17 @@ function attachCloudSubscriptions(user) {
   unsubscribeCloudThreads = NexusCloud.subscribeThreads(
     (cloudThreads) => {
       const msgCache = new Map(state.threads.map((t) => [t.id, t.messages]));
-      state.threads = cloudThreads.map((ct) => ({
+      const merged = cloudThreads.map((ct) => ({
         ...ct,
         messages: msgCache.get(ct.id) || []
       }));
+      // Keep any in-progress local thread that hasn't finished its first Firestore snapshot yet
+      state.threads.forEach((localThread) => {
+        if (!merged.some((t) => t.id === localThread.id) && Array.isArray(localThread.messages) && localThread.messages.length > 0) {
+          merged.unshift(localThread);
+        }
+      });
+      state.threads = merged;
       saveStateLocal();
       renderLibrary();
     },
