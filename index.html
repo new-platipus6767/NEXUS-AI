@@ -5,9 +5,9 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="theme-color" content="#EFF6FF" />
   <title>NE&gt;&lt;US AI · Web Workspace</title>
-  <link rel="manifest" href="manifest.webmanifest?v=4" />
+  <link rel="manifest" href="manifest.webmanifest?v=5" />
   <link rel="icon" type="image/svg+xml" href="assets/nexus_logo.svg" />
-  <link rel="stylesheet" href="styles.css?v=4" />
+  <link rel="stylesheet" href="styles.css?v=5" />
   <script>
     (function () {
       try {
@@ -19,8 +19,8 @@
                   caches.keys().then(function (keys) {
                     return Promise.all(keys.map(function (k) { return caches.delete(k); }));
                   }).finally(function () {
-                    if (!sessionStorage.getItem("nexus_sw_purged_v4")) {
-                      sessionStorage.setItem("nexus_sw_purged_v4", "1");
+                    if (!sessionStorage.getItem("nexus_sw_purged_v5")) {
+                      sessionStorage.setItem("nexus_sw_purged_v5", "1");
                       window.location.reload();
                     }
                   });
@@ -146,10 +146,10 @@
         <!-- Sub-controls Strip -->
         <div class="sub-strip">
           <select id="model-select" class="sub-chip" aria-label="Modelo de IA">
+            <option value="gemini-3.5-flash-lite" selected>Gemini 3.5 Flash-Lite</option>
+            <option value="gemini-3.8-flash">Gemini 3.8 Flash</option>
+            <option value="gemini-3-flash">Gemini 3 Flash</option>
             <option value="gemini-2.5-flash">Gemini 2.5 Flash</option>
-            <option value="gemini-2.5-pro">Gemini 2.5 Pro</option>
-            <option value="gemini-2.0-flash">Gemini 2.0 Flash</option>
-            <option value="gemini-2.0-flash-lite">Gemini 2.0 Lite</option>
           </select>
           <button id="btn-web-search" class="sub-chip toggleable" type="button">🌐 Búsqueda + citas</button>
           <button id="btn-deep-research" class="sub-chip toggleable" type="button">🔎 Deep Research</button>
@@ -394,7 +394,7 @@
     </div>
   </div>
 
-  <script type="module" src="firebase-cloud.js?v=4"></script>
-  <script type="module" src="app.js?v=4"></script>
+  <script type="module" src="firebase-cloud.js?v=5"></script>
+  <script type="module" src="app.js?v=5"></script>
 </body>
 </html>

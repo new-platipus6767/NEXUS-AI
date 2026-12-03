@@ -1,4 +1,4 @@
-import { NexusCloud } from "./firebase-cloud.js?v=4";
+import { NexusCloud } from "./firebase-cloud.js?v=5";
 
 const STORAGE_KEY = "nexus_ai_web_state_v2";
 const GEMINI_KEY_STORAGE = "nexus_gemini_api_key";
@@ -313,7 +313,7 @@ function ensureThread(firstPrompt) {
       id: `thr_${Date.now()}`,
       title: (firstPrompt || "Nueva conversación").slice(0, 60),
       mode: state.mode || "RESEARCH",
-      modelName: document.getElementById("model-select")?.value || "gemini-2.5-flash",
+      modelName: document.getElementById("model-select")?.value || "gemini-3.5-flash-lite",
       updatedAt: new Date().toLocaleString(),
       messages: []
     };
@@ -531,17 +531,149 @@ function escapeHtml(str) {
   );
 }
 
-function resolveOfficialGeminiModel(selectedId) {
-  const allowed = ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash", "gemini-2.0-flash-lite"];
-  if (allowed.includes(selectedId)) return selectedId;
-  return "gemini-2.5-flash";
+const DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite";
+const FALLBACK_GEMINI_MODELS = [
+  "gemini-3.5-flash-lite",
+  "gemini-3.8-flash",
+  "gemini-3-flash",
+  "gemini-3-flash-preview",
+  "gemini-2.5-flash-lite",
+  "gemini-2.5-flash"
+];
+
+let cachedAvailableModels = [];
+
+function formatModelDisplayName(modelId, rawDisplayName) {
+  if (rawDisplayName && /^Gemini\s+/i.test(rawDisplayName)) {
+    return rawDisplayName;
+  }
+  return modelId
+    .replace(/^models\//, "")
+    .split("-")
+    .map((part) => (part.toLowerCase() === "lite" ? "Lite" : part.charAt(0).toUpperCase() + part.slice(1)))
+    .join(" ");
 }
 
-async function callOfficialGeminiRest({ apiKey, modelId, mode, promptText, attachments, history }) {
-  const model = resolveOfficialGeminiModel(modelId);
+function populateModelSelect(modelsList) {
+  const select = document.getElementById("model-select");
+  if (!select || !Array.isArray(modelsList) || modelsList.length === 0) return;
+
+  const previous = state.selectedModel || select.value || DEFAULT_GEMINI_MODEL;
+  select.innerHTML = "";
+  modelsList.forEach((m) => {
+    const opt = document.createElement("option");
+    opt.value = m.id;
+    opt.textContent = m.label || formatModelDisplayName(m.id);
+    select.appendChild(opt);
+  });
+
+  if (modelsList.some((m) => m.id === previous)) {
+    select.value = previous;
+  } else {
+    select.value = modelsList[0].id;
+    state.selectedModel = modelsList[0].id;
+    saveStateLocal();
+  }
+}
+
+async function fetchAvailableGeminiModels(apiKey) {
+  if (!apiKey) return [];
+  try {
+    const res = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models?pageSize=100&key=${encodeURIComponent(apiKey)}`
+    );
+    if (!res.ok) return [];
+    const data = await res.json();
+    const rawModels = Array.isArray(data?.models) ? data.models : [];
+    const usable = rawModels
+      .filter((m) => {
+        const methods = m?.supportedGenerationMethods || [];
+        const id = (m?.name || "").replace(/^models\//, "");
+        return (
+          methods.includes("generateContent") &&
+          id.startsWith("gemini-") &&
+          !/embedding|aqa|imagen|veo|tts|native-audio|robotics|computer-use/i.test(id)
+        );
+      })
+      .map((m) => {
+        const id = m.name.replace(/^models\//, "");
+        return {
+          id,
+          label: formatModelDisplayName(id, m.displayName)
+        };
+      });
+
+    if (usable.length > 0) {
+      // Prioritize newer 3.x models first
+      const preferredOrder = (id) => {
+        const idx = FALLBACK_GEMINI_MODELS.indexOf(id);
+        if (idx >= 0) return idx;
+        if (id.startsWith("gemini-3.8")) return 10;
+        if (id.startsWith("gemini-3.5")) return 11;
+        if (id.startsWith("gemini-3")) return 12;
+        if (id.startsWith("gemini-2.5")) return 20;
+        return 30;
+      };
+      usable.sort((a, b) => preferredOrder(a.id) - preferredOrder(b.id));
+      cachedAvailableModels = usable;
+      populateModelSelect(usable);
+    }
+    return usable;
+  } catch (_) {
+    return [];
+  }
+}
+
+function resolveOfficialGeminiModel(selectedId) {
+  const clean = (selectedId || "").replace(/^models\//, "").trim();
+  if (clean && /^gemini-[a-z0-9._-]+$/i.test(clean)) return clean;
+  return DEFAULT_GEMINI_MODEL;
+}
+
+function extractSuggestedReplacementModel(errMsg, currentModel) {
+  const matches = [...String(errMsg || "").matchAll(/models\/([a-z0-9._-]+)/gi)].map((m) => m[1]);
+  return matches.find((id) => id && id !== currentModel) || null;
+}
+
+function isModelUnavailableError(status, errMsg) {
+  const msg = String(errMsg || "").toLowerCase();
+  return (
+    status === 404 ||
+    msg.includes("no longer available") ||
+    msg.includes("not found") ||
+    msg.includes("is not supported for generatecontent") ||
+    msg.includes("deprecated")
+  );
+}
+
+async function sendGeminiGenerateRequest({ apiKey, model, baseBody }) {
   const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
     model
   )}:generateContent?key=${encodeURIComponent(apiKey)}`;
+
+  const bodyCopy = JSON.parse(JSON.stringify(baseBody));
+  let res = await fetch(endpoint, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(bodyCopy)
+  });
+
+  // Fallback without search tool if a key/model combination rejects tools
+  if (!res.ok && bodyCopy.tools) {
+    delete bodyCopy.tools;
+    res = await fetch(endpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(bodyCopy)
+    });
+  }
+
+  const data = await res.json().catch(() => ({}));
+  return { ok: res.ok, status: res.status, data };
+}
+
+async function callOfficialGeminiRest({ apiKey, modelId, mode, promptText, attachments, history }) {
+  const initialModel = resolveOfficialGeminiModel(modelId);
 
   const systemInstructionText =
     mode === "CODE"
@@ -600,31 +732,56 @@ async function callOfficialGeminiRest({ apiKey, modelId, mode, promptText, attac
     baseBody.tools = [{ google_search: {} }];
   }
 
-  let res = await fetch(endpoint, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(baseBody)
-  });
+  let usedModel = initialModel;
+  let attempt = await sendGeminiGenerateRequest({ apiKey, model: usedModel, baseBody });
 
-  // Fallback without search tool if a key/model combination rejects tools
-  if (!res.ok && baseBody.tools) {
-    delete baseBody.tools;
-    res = await fetch(endpoint, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(baseBody)
-    });
+  if (!attempt.ok) {
+    const firstErrMsg = attempt.data?.error?.message || `HTTP ${attempt.status}`;
+    if (isModelUnavailableError(attempt.status, firstErrMsg)) {
+      const suggested = extractSuggestedReplacementModel(firstErrMsg, usedModel);
+      const discovered =
+        cachedAvailableModels.length > 0
+          ? cachedAvailableModels.map((m) => m.id)
+          : (await fetchAvailableGeminiModels(apiKey)).map((m) => m.id);
+
+      const candidates = [
+        suggested,
+        ...discovered,
+        ...FALLBACK_GEMINI_MODELS
+      ].filter((id, idx, arr) => id && id !== usedModel && arr.indexOf(id) === idx);
+
+      for (const candidate of candidates.slice(0, 4)) {
+        const retry = await sendGeminiGenerateRequest({ apiKey, model: candidate, baseBody });
+        if (retry.ok) {
+          attempt = retry;
+          usedModel = candidate;
+          const select = document.getElementById("model-select");
+          if (select) {
+            if (![...select.options].some((o) => o.value === candidate)) {
+              const opt = document.createElement("option");
+              opt.value = candidate;
+              opt.textContent = formatModelDisplayName(candidate);
+              select.prepend(opt);
+            }
+            select.value = candidate;
+          }
+          state.selectedModel = candidate;
+          saveStateLocal();
+          break;
+        }
+        attempt = retry;
+      }
+    }
   }
 
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    const errMsg = data?.error?.message || `HTTP ${res.status}`;
+  if (!attempt.ok) {
+    const errMsg = attempt.data?.error?.message || `HTTP ${attempt.status}`;
     throw new Error(errMsg);
   }
 
-  const parts = data?.candidates?.[0]?.content?.parts || [];
+  const parts = attempt.data?.candidates?.[0]?.content?.parts || [];
   let text = parts.map((p) => p.text || "").join("").trim();
-  const groundingChunks = data?.candidates?.[0]?.groundingMetadata?.groundingChunks || [];
+  const groundingChunks = attempt.data?.candidates?.[0]?.groundingMetadata?.groundingChunks || [];
   if (groundingChunks.length > 0) {
     const links = groundingChunks
       .map((c) => c?.web)
@@ -640,11 +797,11 @@ async function callOfficialGeminiRest({ apiKey, modelId, mode, promptText, attac
     throw new Error("El modelo no devolvió texto.");
   }
 
-  return { text, modelUsed: model };
+  return { text, modelUsed: usedModel };
 }
 
 async function queryGeminiDirectOrNode(promptText, attachments, history) {
-  const modelId = document.getElementById("model-select")?.value || "gemini-2.5-flash";
+  const modelId = document.getElementById("model-select")?.value || state.selectedModel || DEFAULT_GEMINI_MODEL;
   const apiKey = getStoredGeminiApiKey();
 
   // 1. Direct official Gemini API call using user's API key stored in localStorage
@@ -1070,7 +1227,7 @@ document.getElementById("btn-toggle-key-vis")?.addEventListener("click", () => {
   geminiApiKeyInput.type = geminiApiKeyInput.type === "password" ? "text" : "password";
 });
 
-document.getElementById("btn-save-gemini-key")?.addEventListener("click", () => {
+document.getElementById("btn-save-gemini-key")?.addEventListener("click", async () => {
   const raw = (geminiApiKeyInput?.value || "").trim();
   if (!raw) {
     alert("Pega una API Key de Gemini válida antes de guardar.");
@@ -1078,7 +1235,13 @@ document.getElementById("btn-save-gemini-key")?.addEventListener("click", () => 
   }
   setStoredGeminiApiKey(raw);
   updateSyncStatusUi();
+  fetchAvailableGeminiModels(raw);
   alert("API Key de Gemini guardada en localStorage. Ya puedes usar el chat directamente.");
+});
+
+document.getElementById("model-select")?.addEventListener("change", (e) => {
+  state.selectedModel = e.target.value;
+  saveStateLocal();
 });
 
 btnClearGeminiKey?.addEventListener("click", () => {
@@ -1158,3 +1321,6 @@ renderMessages();
 renderLibrary();
 codeEditorTextarea.value = state.studioCode || DEFAULT_STUDIO_HTML;
 detectNodeServer();
+if (getStoredGeminiApiKey()) {
+  fetchAvailableGeminiModels(getStoredGeminiApiKey());
+}
