@@ -1,4 +1,4 @@
-import { NexusCloud } from "./firebase-cloud.js?v=13";
+import { NexusCloud } from "./firebase-cloud.js?v=14";
 
 const STORAGE_KEY = "nexus_ai_web_state_v2";
 const GEMINI_KEY_STORAGE = "nexus_gemini_api_key";
@@ -1721,18 +1721,156 @@ async function callOfficialGeminiRest({
   };
 }
 
-function buildSharedSystemInstruction(mode, wantsImage = false) {
-  const baseInstruction = wantsImage
-    ? "Eres NE><US AI Illustrator. Crea una ilustración vectorial detallada, colorida y bien dibujada en SVG válido dentro de un bloque ```svg (con viewBox='0 0 800 500' y fondo completo). Sé breve fuera del bloque: explica en 1 frase que ya puede descargarla directamente en PNG, JPG o SVG."
-    : mode === "CODE"
-    ? "Eres NE><US AI Architect. Responde en español y entrega código web completo y funcional dentro de bloques ```html."
-    : mode === "DATA"
-    ? "Eres NE><US AI Data Analyst. Analiza datos con claridad, tablas y métricas clave en español."
-    : "Eres NE><US AI, un asistente experto. Responde con claridad y rigor técnico en el idioma del usuario.";
+function buildSharedSystemInstruction(mode, wantsImage = false, webContext = null) {
+  const modeHint =
+    mode === "CODE"
+      ? "Eres NE><US AI Architect. Responde en español y entrega código web completo y funcional dentro de bloques ```html."
+      : mode === "DATA"
+      ? "Eres NE><US AI Data Analyst. Analiza datos con claridad, tablas y métricas clave en español."
+      : wantsImage
+      ? "Eres NE><US AI Illustrator. Crea una ilustración vectorial detallada, colorida y bien dibujada en SVG válido dentro de un bloque ```svg (con viewBox='0 0 800 500' y fondo completo). Sé breve fuera del bloque: explica en 1 frase que ya puede descargarla directamente en PNG, JPG o SVG."
+      : "Eres NE><US AI, un asistente experto. Responde con claridad y rigor técnico en el idioma del usuario. Nunca antepongas etiquetas como '[Modo RESEARCH]' en tus respuestas.";
+
+  const parts = [modeHint];
+  const todayStr = new Date().toLocaleDateString("es-ES", {
+    year: "numeric",
+    month: "long",
+    day: "numeric"
+  });
+  parts.push(`Fecha actual: ${todayStr}.`);
+
+  if (webContext && webContext.summaryText) {
+    parts.push(
+      `Usa esta información web en tiempo real consultada hoy (${todayStr}) para responder con precisión y cita las fuentes relevantes. NO digas que no tienes acceso a búsqueda web:\n${webContext.summaryText}`
+    );
+  }
   const customExtra = (state.customSystemPrompt || "").trim();
-  return customExtra
-    ? `${baseInstruction}\n\nInstrucciones personalizadas del usuario: ${customExtra}`
-    : baseInstruction;
+  if (customExtra) {
+    parts.push(`Instrucciones personalizadas del usuario: ${customExtra}`);
+  }
+  return parts.join("\n\n");
+}
+
+function isWebSearchIntent(promptText, mode) {
+  if (mode === "IMAGE") return false;
+  const txt = String(promptText || "").trim();
+  if (!txt) return false;
+  return /(\bbusca(r|me)?\b|\bsearch\b|\binvestiga\b|\búltim[oa]s?\b|\bultim[oa]s?\b|\bactualidad\b|\bnoticias\b|\bprecio\b|\blanzamiento\b|\bmodelo actual\b|\ba día de hoy\b|\bhoy\b|\b2025\b|\b2026\b|\bquién (es|ganó)\b|\bquien (es|gano)\b|\bcuál es el\b|\bcual es el\b)/i.test(
+    txt
+  );
+}
+
+function cleanWebSearchQuery(promptText) {
+  return String(promptText || "")
+    .replace(/[¿?¡!"]/g, " ")
+    .replace(
+      /\b(por favor|me puedes|puedes|podrías|podrias|buscar|busca|dime|dame|cuéntame|cuentame|cual es el|cuál es el|cual es la|cuál es la|que es|qué es|cuales son|cuáles son|sobre|acerca de|en internet|en la web)\b/gi,
+      " "
+    )
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 100);
+}
+
+async function fetchWikipediaLiveSnippets(lang, searchQuery, signal) {
+  if (!searchQuery) return [];
+  const url = `https://${lang}.wikipedia.org/w/api.php?action=query&generator=search&gsrsearch=${encodeURIComponent(
+    searchQuery
+  )}&gsrlimit=3&prop=extracts|info&exintro=1&explaintext=1&exchars=750&inprop=url&format=json&origin=*`;
+  const res = await fetchWithTimeout(url, { method: "GET" }, 4500, signal);
+  if (!res.ok) return [];
+  const data = await res.json().catch(() => null);
+  const pages = data?.query?.pages ? Object.values(data.query.pages) : [];
+  return pages
+    .sort((a, b) => (a.index || 99) - (b.index || 99))
+    .filter((p) => p && p.extract && p.fullurl)
+    .map((p) => ({
+      title: p.title,
+      url: p.fullurl,
+      extract: String(p.extract).replace(/\s+/g, " ").trim().slice(0, 650)
+    }));
+}
+
+async function fetchLiveWebContext(promptText, signal, onProgress) {
+  const cleaned = cleanWebSearchQuery(promptText) || String(promptText || "").trim().slice(0, 80);
+  if (!cleaned) return null;
+  onProgress?.(`Buscando en la web "${cleaned}"...`);
+
+  const englishAlt = cleaned
+    .replace(/\b(ultimo|último|ultima|última|nuevo|nueva|actual)\b/gi, "")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  const tasks = [
+    fetchWikipediaLiveSnippets("es", cleaned, signal).catch(() => []),
+    fetchWikipediaLiveSnippets("en", englishAlt || cleaned, signal).catch(() => []),
+    fetchWithTimeout(
+      `https://api.duckduckgo.com/?q=${encodeURIComponent(englishAlt || cleaned)}&format=json&no_html=1&skip_disambig=1`,
+      { method: "GET" },
+      3500,
+      signal
+    )
+      .then((r) => (r.ok ? r.json() : null))
+      .catch(() => null)
+  ];
+
+  const [esWiki, enWiki, ddg] = await Promise.all(tasks);
+  const sources = [];
+  const seenUrls = new Set();
+
+  const pushSource = (title, url, extract) => {
+    if (!url || !extract || seenUrls.has(url)) return;
+    seenUrls.add(url);
+    sources.push({ title: title || url, url, extract });
+  };
+
+  (enWiki || []).forEach((s) => pushSource(s.title, s.url, s.extract));
+  (esWiki || []).forEach((s) => pushSource(s.title, s.url, s.extract));
+  if (ddg?.AbstractText && ddg?.AbstractURL) {
+    pushSource(ddg.Heading || cleaned, ddg.AbstractURL, ddg.AbstractText);
+  }
+
+  if (sources.length === 0) return null;
+  const top = sources.slice(0, 4);
+  const summaryText = top
+    .map((s, idx) => `[${idx + 1}] ${s.title} (${s.url}):\n${s.extract}`)
+    .join("\n\n");
+  return { sources: top, summaryText };
+}
+
+async function resizeImageDataUrl(dataUrl, maxDim = 420, quality = 0.55) {
+  return new Promise((resolve) => {
+    try {
+      const img = new Image();
+      img.onload = () => {
+        try {
+          const w = img.naturalWidth || 420;
+          const h = img.naturalHeight || 420;
+          const scale = Math.min(1, maxDim / Math.max(w, h));
+          const tw = Math.max(1, Math.round(w * scale));
+          const th = Math.max(1, Math.round(h * scale));
+          const canvas = document.createElement("canvas");
+          canvas.width = tw;
+          canvas.height = th;
+          const ctx = canvas.getContext("2d");
+          ctx.fillStyle = "#ffffff";
+          ctx.fillRect(0, 0, tw, th);
+          ctx.drawImage(img, 0, 0, tw, th);
+          resolve({
+            dataUrl: canvas.toDataURL("image/jpeg", quality),
+            width: w,
+            height: h
+          });
+        } catch (_) {
+          resolve(null);
+        }
+      };
+      img.onerror = () => resolve(null);
+      img.src = dataUrl;
+    } catch (_) {
+      resolve(null);
+    }
+  });
 }
 
 async function autoConvertSvgsInText(text, onProgress) {
@@ -1758,13 +1896,41 @@ async function autoConvertSvgsInText(text, onProgress) {
   return autoConvertedImages;
 }
 
-function buildOpenAiMessages({ mode, promptText, attachments, history, wantsImage = false, includeVision = true }) {
-  const messages = [
-    { role: "system", content: buildSharedSystemInstruction(mode, wantsImage) }
-  ];
+function buildOpenAiMessages({
+  mode,
+  promptText,
+  attachments,
+  history,
+  wantsImage = false,
+  includeVision = true,
+  webContext = null,
+  maxTotalChars = 11500,
+  resizedImagesMap = null
+}) {
+  const systemText = buildSharedSystemInstruction(mode, wantsImage, webContext);
+  const messages = [{ role: "system", content: systemText }];
 
-  if (Array.isArray(history) && history.length > 0) {
-    history
+  let userText = promptText || "Analiza los archivos adjuntos.";
+  const imageParts = [];
+
+  for (const att of attachments || []) {
+    if (att.dataUrl && att.type && att.type.startsWith("image/")) {
+      const compactUrl = resizedImagesMap?.get(att) || att.dataUrl;
+      if (includeVision && compactUrl) {
+        imageParts.push({ type: "image_url", image_url: { url: compactUrl } });
+      } else {
+        const dims = att.width && att.height ? ` (${att.width}x${att.height}px)` : "";
+        userText += `\n[Imagen adjunta por el usuario: ${att.name || "imagen"}${dims}]`;
+      }
+    } else if (att.textContent) {
+      userText += `\n\n[Archivo adjunto: ${att.name}]\n${att.textContent.slice(0, 4500)}`;
+    }
+  }
+
+  let budget = Math.max(1500, maxTotalChars - systemText.length - userText.length);
+  const trimmedHistory = [];
+  if (Array.isArray(history) && history.length > 0 && budget > 300) {
+    const cleanHist = history
       .filter(
         (m) =>
           m &&
@@ -1772,32 +1938,20 @@ function buildOpenAiMessages({ mode, promptText, attachments, history, wantsImag
           !String(m.id || "").startsWith("msg_err_") &&
           !String(m.id || "").startsWith("msg_thinking_")
       )
-      .slice(-8)
-      .forEach((m) => {
-        messages.push({
-          role: m.role === "user" ? "user" : "assistant",
-          content: String(m.content || "")
-        });
+      .slice(-6);
+    for (let i = cleanHist.length - 1; i >= 0; i--) {
+      const m = cleanHist[i];
+      const content = String(m.content || "").slice(0, 1200);
+      if (content.length + 32 > budget) break;
+      budget -= content.length + 32;
+      trimmedHistory.unshift({
+        role: m.role === "user" ? "user" : "assistant",
+        content
       });
-  }
-
-  const prefix = state.deepResearch
-    ? `[Modo ${mode} · Deep Research] `
-    : `[Modo ${mode}] `;
-  let userText = `${prefix}${promptText || "Analiza los archivos adjuntos."}`;
-  const imageParts = [];
-
-  for (const att of attachments || []) {
-    if (att.dataUrl && att.type && att.type.startsWith("image/")) {
-      if (includeVision) {
-        imageParts.push({ type: "image_url", image_url: { url: att.dataUrl } });
-      } else {
-        userText += `\n[Imagen adjunta: ${att.name || "imagen"}]`;
-      }
-    } else if (att.textContent) {
-      userText += `\n\n[Archivo adjunto: ${att.name}]\n${att.textContent.slice(0, 12000)}`;
     }
   }
+
+  messages.push(...trimmedHistory);
 
   if (imageParts.length > 0) {
     messages.push({
@@ -1891,20 +2045,38 @@ async function tryBrowserBuiltInAi({ promptText, mode, attachments, history, sig
   }
 }
 
-async function tryLlm7KeylessFallback({ mode, promptText, attachments, history, wantsImage, signal, onProgress }) {
-  const modelsToTry = mode === "CODE"
+async function tryLlm7KeylessFallback({
+  mode,
+  promptText,
+  attachments,
+  history,
+  wantsImage,
+  webContext,
+  resizedImagesMap,
+  hasImageAttachment,
+  signal,
+  onProgress
+}) {
+  const modelsToTry = hasImageAttachment
+    ? ["minimax-m3", "mistral-Nemo-Instruct-2407"]
+    : mode === "CODE"
     ? ["codestral-latest", "gpt-oss:20b", "mistral-Nemo-Instruct-2407"]
     : ["mistral-Nemo-Instruct-2407", "gpt-oss:20b", "codestral-latest"];
-  const messages = buildOpenAiMessages({
-    mode,
-    promptText,
-    attachments,
-    history,
-    wantsImage,
-    includeVision: false
-  });
+
   for (const model of modelsToTry) {
     if (signal?.aborted) break;
+    const useVision = hasImageAttachment && model === "minimax-m3";
+    const messages = buildOpenAiMessages({
+      mode,
+      promptText,
+      attachments,
+      history,
+      wantsImage,
+      includeVision: useVision,
+      webContext,
+      maxTotalChars: 11000,
+      resizedImagesMap
+    });
     try {
       onProgress?.(`Conectando con motor alternativo (${model})...`);
       const res = await fetchWithTimeout(
@@ -1926,8 +2098,9 @@ async function tryLlm7KeylessFallback({ mode, promptText, attachments, history, 
         const text = (data?.choices?.[0]?.message?.content || "").trim();
         if (text) {
           const generatedImages = await autoConvertSvgsInText(text, onProgress);
+          const withSources = appendWebSourcesIfMissing(text, webContext);
           return {
-            text,
+            text: withSources,
             generatedImages: generatedImages.length > 0 ? generatedImages : undefined,
             modelUsed: `${model} (Sin Key)`
           };
@@ -1938,6 +2111,16 @@ async function tryLlm7KeylessFallback({ mode, promptText, attachments, history, 
     }
   }
   return null;
+}
+
+function appendWebSourcesIfMissing(text, webContext) {
+  if (!webContext?.sources?.length) return text;
+  if (/https?:\/\/\S+/i.test(text) && /fuentes/i.test(text)) return text;
+  const links = webContext.sources
+    .slice(0, 4)
+    .map((s, i) => `[${i + 1}] ${s.title} (${s.url})`)
+    .join("\n");
+  return `${text}\n\nFuentes web consultadas:\n${links}`;
 }
 
 async function waitWithLiveCountdown(totalSeconds, signal, onProgress) {
@@ -1952,7 +2135,23 @@ async function waitWithLiveCountdown(totalSeconds, signal, onProgress) {
 
 async function callKeylessPublicAi({ promptText, mode, attachments, history, signal, onProgress }) {
   const wantsImage = isImageGenerationIntent(mode, promptText, attachments);
-  const hasImageAttachment = Array.isArray(attachments) && attachments.some((a) => a.type?.startsWith("image/") && a.dataUrl);
+  const imageAtts = Array.isArray(attachments)
+    ? attachments.filter((a) => a.type?.startsWith("image/") && a.dataUrl)
+    : [];
+  const hasImageAttachment = imageAtts.length > 0;
+
+  // Prepare compact thumbnails for vision-capable keyless fallback (never raw 100KB base64!)
+  const resizedImagesMap = new Map();
+  if (hasImageAttachment) {
+    for (const att of imageAtts.slice(0, 2)) {
+      const resized = await resizeImageDataUrl(att.dataUrl, 384, 0.55);
+      if (resized?.dataUrl) {
+        resizedImagesMap.set(att, resized.dataUrl);
+        att.width = resized.width;
+        att.height = resized.height;
+      }
+    }
+  }
 
   // 1. Direct real image generation without API key
   if (wantsImage && !hasImageAttachment) {
@@ -1990,30 +2189,63 @@ async function callKeylessPublicAi({ promptText, mode, attachments, history, sig
         if (err?.code === "USER_CANCELLED") throw err;
       }
     }
-    // Fallback below to SVG generation -> PNG/JPG if raster image endpoint fails
   }
 
-  // 2. Keyless chat/code/data/SVG via multi-provider public pool
-  const callPollinationsText = async (forceSvg = false) => {
-    const messages = buildOpenAiMessages({
+  // 2. Live Web Search Context when requested or implied ("buscar", "último", etc.)
+  let webContext = null;
+  if (!wantsImage && (state.webSearch || state.deepResearch || isWebSearchIntent(promptText, mode))) {
+    webContext = await fetchLiveWebContext(promptText, signal, onProgress).catch(() => null);
+  }
+
+  // 3. Try vision-capable keyless model first when user attached a photo
+  if (hasImageAttachment) {
+    const visionRes = await tryLlm7KeylessFallback({
       mode,
       promptText,
       attachments,
       history,
-      wantsImage: forceSvg,
-      includeVision: hasImageAttachment
+      wantsImage,
+      webContext,
+      resizedImagesMap,
+      hasImageAttachment: true,
+      signal,
+      onProgress
     });
+    if (visionRes) return visionRes;
+  }
 
-    const payload = {
-      model: hasImageAttachment ? "openai" : "openai-fast",
-      messages,
-      temperature: Number(state.temperature ?? 0.7)
-    };
+  // 4. Keyless chat/code/data/SVG via Pollinations (strictly <= 9,500 chars & text-safe, no huge base64!)
+  const callPollinationsText = async (forceSvg = false) => {
+    const effectivePrompt =
+      hasImageAttachment
+        ? `${promptText || "Hola"}\n(Nota al asistente: el usuario adjuntó una foto, pero el motor gratuito sin API Key solo recibe texto. Indícale brevemente en 1 frase que para analizar píxeles de fotos puede añadir una API Key opcional en Ajustes, y responde igualmente a su mensaje con amabilidad.)`
+        : promptText;
 
+    let maxChars = 9500;
     for (let attemptIdx = 0; attemptIdx < 2; attemptIdx++) {
+      const messages = buildOpenAiMessages({
+        mode,
+        promptText: effectivePrompt,
+        attachments,
+        history: attemptIdx > 0 ? [] : history,
+        wantsImage: forceSvg,
+        includeVision: false,
+        webContext,
+        maxTotalChars: maxChars,
+        resizedImagesMap
+      });
+
+      const payload = {
+        model: "openai-fast",
+        messages,
+        temperature: Number(state.temperature ?? 0.7)
+      };
+
       onProgress?.(
         forceSvg
           ? "Creando ilustración SVG → PNG/JPG (sin API Key)..."
+          : webContext
+          ? "Sintetizando resultados web en tiempo real..."
           : "Consultando a NE><US IA (sin API Key)..."
       );
 
@@ -2031,31 +2263,20 @@ async function callKeylessPublicAi({ promptText, mode, attachments, history, sig
         );
       } catch (err) {
         if (err?.code === "USER_CANCELLED") throw err;
-        const backup = await tryLlm7KeylessFallback({ mode, promptText, attachments, history, wantsImage: forceSvg, signal, onProgress });
-        if (backup) return backup;
-        throw err;
-      }
-
-      if (res.status === 400 && hasImageAttachment) {
-        payload.model = "openai-fast";
-        payload.messages = buildOpenAiMessages({
+        const backup = await tryLlm7KeylessFallback({
           mode,
-          promptText,
+          promptText: effectivePrompt,
           attachments,
           history,
           wantsImage: forceSvg,
-          includeVision: false
+          webContext,
+          resizedImagesMap,
+          hasImageAttachment: false,
+          signal,
+          onProgress
         });
-        res = await fetchWithTimeout(
-          "https://text.pollinations.ai/openai",
-          {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(payload)
-          },
-          30000,
-          signal
-        );
+        if (backup) return backup;
+        throw err;
       }
 
       if (res.ok) {
@@ -2070,9 +2291,9 @@ async function callKeylessPublicAi({ promptText, mode, attachments, history, sig
         }
         const generatedImages = await autoConvertSvgsInText(text, onProgress);
         return {
-          text,
+          text: appendWebSourcesIfMissing(text, webContext),
           generatedImages: generatedImages.length > 0 ? generatedImages : undefined,
-          modelUsed: "NE><US IA Pública (Sin Key)"
+          modelUsed: webContext ? "NE><US IA + Web en Vivo (Sin Key)" : "NE><US IA Pública (Sin Key)"
         };
       }
 
@@ -2081,8 +2302,25 @@ async function callKeylessPublicAi({ promptText, mode, attachments, history, sig
       const waitMatch = String(errMsg).match(/retry after\s+(\d+)\s*s/i);
       const waitSec = waitMatch ? Number(waitMatch[1]) : 0;
 
+      // Shrink and retry cleanly if prompt length exceeded server limit
+      if (/too long|16,?000|token|length/i.test(errMsg) && attemptIdx === 0) {
+        maxChars = 4500;
+        continue;
+      }
+
       // Try alternative keyless provider immediately before waiting
-      const backup = await tryLlm7KeylessFallback({ mode, promptText, attachments, history, wantsImage: forceSvg, signal, onProgress });
+      const backup = await tryLlm7KeylessFallback({
+        mode,
+        promptText: effectivePrompt,
+        attachments,
+        history,
+        wantsImage: forceSvg,
+        webContext,
+        resizedImagesMap,
+        hasImageAttachment: false,
+        signal,
+        onProgress
+      });
       if (backup) return backup;
 
       if ((res.status === 402 || res.status === 429) && attemptIdx === 0 && waitSec > 0 && waitSec <= 46) {
