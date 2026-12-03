@@ -1,4 +1,4 @@
-import { NexusCloud } from "./firebase-cloud.js?v=8";
+import { NexusCloud } from "./firebase-cloud.js?v=9";
 
 const STORAGE_KEY = "nexus_ai_web_state_v2";
 const GEMINI_KEY_STORAGE = "nexus_gemini_api_key";
@@ -1674,11 +1674,69 @@ promptInput.addEventListener("keydown", (e) => {
 
 document.getElementById("btn-attach-file").addEventListener("click", () => document.getElementById("file-input").click());
 document.getElementById("btn-attach-image").addEventListener("click", () => document.getElementById("image-input").click());
-document.getElementById("file-input").addEventListener("change", (e) => handleFiles(e.target.files));
-document.getElementById("image-input").addEventListener("change", (e) => handleFiles(e.target.files));
+document.getElementById("file-input").addEventListener("change", (e) => {
+  handleFiles(e.target.files);
+  e.target.value = "";
+});
+document.getElementById("image-input").addEventListener("change", (e) => {
+  handleFiles(e.target.files);
+  e.target.value = "";
+});
 
 document.getElementById("btn-export-bundle").addEventListener("click", () => {
   downloadFile("nexus_web_project.html", state.studioCode || DEFAULT_STUDIO_HTML, "text/html");
+});
+
+// Ctrl+V / Clipboard image & file paste support
+function extractFilesFromClipboard(clipboardData) {
+  const collected = [];
+  if (!clipboardData) return collected;
+  if (clipboardData.items && clipboardData.items.length > 0) {
+    Array.from(clipboardData.items).forEach((item, idx) => {
+      if (item.kind === "file") {
+        const file = item.getAsFile();
+        if (file) {
+          const ext = (file.type || "").split("/")[1] || "png";
+          const safeName =
+            !file.name || file.name === "image.png"
+              ? `captura_${Date.now()}_${idx}.${ext}`
+              : file.name;
+          try {
+            collected.push(new File([file], safeName, { type: file.type || "image/png" }));
+          } catch (_) {
+            collected.push(file);
+          }
+        }
+      }
+    });
+  }
+  if (collected.length === 0 && clipboardData.files && clipboardData.files.length > 0) {
+    return Array.from(clipboardData.files);
+  }
+  return collected;
+}
+
+window.addEventListener("paste", (e) => {
+  if (!state.authenticated && !cloudUser) return;
+  const target = e.target;
+  const isSettingsOrStudioInput =
+    target &&
+    (target.id === "code-editor-textarea" ||
+      target.id === "gemini-api-key-input" ||
+      target.id === "gemini-api-key2-input" ||
+      target.id === "gemini-endpoint-input" ||
+      target.id === "server-url-input");
+  if (isSettingsOrStudioInput) return;
+
+  const files = extractFilesFromClipboard(e.clipboardData);
+  if (files.length > 0) {
+    e.preventDefault();
+    handleFiles(files);
+    if (!document.getElementById("view-chat").classList.contains("active")) {
+      switchTab("view-chat");
+    }
+    promptInput?.focus();
+  }
 });
 
 // Drag & Drop support
