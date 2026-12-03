@@ -478,6 +478,50 @@ input, textarea, select {
   transform: translateY(-1px);
 }
 
+.api-key-notice {
+  margin: 6px 16px 0;
+  padding: 10px 14px;
+  border-radius: 18px;
+  background: rgba(37, 99, 235, 0.1);
+  border: 1px solid rgba(37, 99, 235, 0.28);
+  backdrop-filter: blur(14px);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.api-key-notice-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 0.8rem;
+  line-height: 1.35;
+}
+
+.api-key-notice-text strong {
+  color: var(--primary);
+}
+
+.key-status-pill {
+  font-size: 0.78rem;
+  font-weight: 600;
+  padding: 4px 10px;
+  border-radius: 999px;
+}
+
+.key-status-pill.ready {
+  background: rgba(16, 185, 129, 0.14);
+  color: #059669;
+  border: 1px solid rgba(16, 185, 129, 0.3);
+}
+
+.key-status-pill.missing {
+  background: rgba(217, 119, 6, 0.14);
+  color: #b45309;
+  border: 1px solid rgba(217, 119, 6, 0.3);
+}
+
 .messages-list {
   max-width: 780px;
   margin: 0 auto;

@@ -5,9 +5,33 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="theme-color" content="#EFF6FF" />
   <title>NE&gt;&lt;US AI · Web Workspace</title>
-  <link rel="manifest" href="manifest.webmanifest" />
+  <link rel="manifest" href="manifest.webmanifest?v=4" />
   <link rel="icon" type="image/svg+xml" href="assets/nexus_logo.svg" />
-  <link rel="stylesheet" href="styles.css" />
+  <link rel="stylesheet" href="styles.css?v=4" />
+  <script>
+    (function () {
+      try {
+        if ("serviceWorker" in navigator) {
+          navigator.serviceWorker.getRegistrations().then(function (regs) {
+            if (regs && regs.length > 0) {
+              Promise.all(regs.map(function (r) { return r.unregister(); })).then(function () {
+                if ("caches" in window) {
+                  caches.keys().then(function (keys) {
+                    return Promise.all(keys.map(function (k) { return caches.delete(k); }));
+                  }).finally(function () {
+                    if (!sessionStorage.getItem("nexus_sw_purged_v4")) {
+                      sessionStorage.setItem("nexus_sw_purged_v4", "1");
+                      window.location.reload();
+                    }
+                  });
+                }
+              });
+            }
+          });
+        }
+      } catch (_) {}
+    })();
+  </script>
 </head>
 <body>
   <!-- Ambient light orbs for Liquid Glass refraction -->
@@ -31,22 +55,22 @@
         class="framed-logo-hero"
       />
       <p class="auth-subtitle">
-        Investigación, análisis de datos en tiempo real, estudio de código en vivo y sincronización directa en servidor Cloud.
+        Investigación, análisis de datos en tiempo real, estudio de código en vivo y conexión directa con la API oficial de Gemini.
       </p>
 
       <div class="feature-list">
         <div class="feature-item">
           <span class="feature-icon" aria-hidden="true">✦</span>
           <div>
-            <strong>Firebase AI Logic Integrado</strong>
-            <p>Sin pedir claves locales: conectado al motor Gemini en la nube.</p>
+            <strong>API Oficial de Gemini Directa</strong>
+            <p>Usa tu API Key de Google AI Studio directamente desde GitHub Pages, sin App Check.</p>
           </div>
         </div>
         <div class="feature-item">
           <span class="feature-icon" aria-hidden="true">☁️</span>
           <div>
-            <strong>Guardado en Servidor (Firestore &amp; Node)</strong>
-            <p>Tus chats, proyectos de código y ajustes se guardan en el servidor.</p>
+            <strong>Modo Local o Cloud Sync</strong>
+            <p>Guarda tus chats en localStorage, Cloud Firestore o servidor Node opcional.</p>
           </div>
         </div>
         <div class="feature-item">
@@ -90,7 +114,7 @@
           class="framed-logo-topbar"
         />
         <span id="dev-badge" class="pill-badge hidden">DEV</span>
-        <span id="sync-badge" class="status-badge online">☁️ Servidor</span>
+        <span id="sync-badge" class="status-badge online">✦ Gemini Directo</span>
       </div>
       <div class="top-bar-actions">
         <button id="btn-quick-theme" class="icon-btn" title="Tema y apariencia" aria-label="Cambiar tema y apariencia">
@@ -99,7 +123,7 @@
         <button id="btn-tools-open" class="icon-btn" title="Herramientas" aria-label="Abrir herramientas">
           <span>✨</span>
         </button>
-        <button id="btn-alerts" class="icon-btn" title="Estado del servidor" aria-label="Estado del servidor">
+        <button id="btn-alerts" class="icon-btn" title="Estado de conexión" aria-label="Estado de conexión">
           <span>🔔</span>
           <span id="alerts-count" class="badge-dot hidden">0</span>
         </button>
@@ -122,14 +146,23 @@
         <!-- Sub-controls Strip -->
         <div class="sub-strip">
           <select id="model-select" class="sub-chip" aria-label="Modelo de IA">
-            <option value="gemini-3.8-flash">Flash 3.8</option>
-            <option value="gemini-3.8-flash-thinking">Think 3.8</option>
-            <option value="gemini-3.5-flash-lite">Lite 3.5</option>
             <option value="gemini-2.5-flash">Gemini 2.5 Flash</option>
+            <option value="gemini-2.5-pro">Gemini 2.5 Pro</option>
+            <option value="gemini-2.0-flash">Gemini 2.0 Flash</option>
+            <option value="gemini-2.0-flash-lite">Gemini 2.0 Lite</option>
           </select>
           <button id="btn-web-search" class="sub-chip toggleable" type="button">🌐 Búsqueda + citas</button>
           <button id="btn-deep-research" class="sub-chip toggleable" type="button">🔎 Deep Research</button>
           <button id="btn-open-tools-sub" class="sub-chip" type="button">⚡ Herramientas</button>
+        </div>
+
+        <!-- Non-blocking API Key Notice (shown when no Gemini API key is configured yet) -->
+        <div id="api-key-notice" class="api-key-notice hidden" role="status">
+          <div class="api-key-notice-text">
+            <strong>🔑 Configura tu API Key de Gemini</strong>
+            <span>Pega tu clave de Google AI Studio en <em>Ajustes &amp; Servidor</em> para activar el chat directo.</span>
+          </div>
+          <button id="btn-notice-go-settings" class="btn-primary-sm" type="button">Ir a Ajustes</button>
         </div>
 
         <!-- Chat Scroll Area + Drag Drop Zone -->
@@ -189,7 +222,7 @@
       <section id="view-library" class="tab-view" aria-label="Archivo y Conversaciones">
         <div class="section-header">
           <h2>Archivo &amp; Conversaciones</h2>
-          <p id="library-sync-subtitle">Sincronizado con el servidor y disponible en tu dispositivo.</p>
+          <p id="library-sync-subtitle">Guardado localmente y sincronizado cuando hay servidor disponible.</p>
         </div>
         <div id="library-threads-list" class="card-grid"></div>
       </section>
@@ -225,10 +258,32 @@
       <section id="view-settings" class="tab-view" aria-label="Ajustes y Servidor">
         <div class="section-header">
           <h2>Ajustes &amp; Servidor</h2>
-          <p>Tema claro azul, barra Liquid Glass y guardado en servidor activos.</p>
+          <p>Configura tu API Key de Gemini, apariencia Liquid Glass y guardado.</p>
         </div>
 
         <div class="settings-stack">
+          <div class="settings-card liquid-glass-panel">
+            <h3>API Key de Gemini (Google AI Studio)</h3>
+            <p class="muted-text">
+              Pega directamente tu API Key de Google AI Studio. Se guarda únicamente en el <code>localStorage</code> de tu navegador y envía las peticiones directo a Gemini sin App Check.
+            </p>
+            <div class="api-key-row">
+              <input
+                id="gemini-api-key-input"
+                type="password"
+                placeholder="AIzaSy... (pega tu API Key de Gemini)"
+                autocomplete="off"
+                aria-label="API Key de Gemini"
+              />
+              <button id="btn-toggle-key-vis" class="btn-secondary" type="button" title="Mostrar u ocultar clave">👁️</button>
+              <button id="btn-save-gemini-key" class="btn-primary-sm" type="button">Guardar Key</button>
+            </div>
+            <div class="setting-row" style="padding-bottom:0; margin-top:6px;">
+              <span id="gemini-key-status" class="key-status-pill missing">Sin API Key configurada</span>
+              <button id="btn-clear-gemini-key" class="btn-danger-sm hidden" type="button">Borrar Key</button>
+            </div>
+          </div>
+
           <div class="settings-card liquid-glass-panel">
             <h3>Apariencia</h3>
             <div class="setting-row">
@@ -257,7 +312,7 @@
           <div class="settings-card liquid-glass-panel">
             <h3>Servidor &amp; Sincronización Cloud</h3>
             <p id="cloud-status-detail" class="muted-text">
-              Conectado a Firebase (gen-lang-client-0170236143) para IA y guardado en Cloud Firestore.
+              Opcional: conecta Google para sincronizar conversaciones en Cloud Firestore, o deja el modo local activo.
             </p>
             <div class="setting-row">
               <span id="google-account-label">Cuenta Google</span>
@@ -339,7 +394,7 @@
     </div>
   </div>
 
-  <script type="module" src="firebase-cloud.js"></script>
-  <script type="module" src="app.js"></script>
+  <script type="module" src="firebase-cloud.js?v=4"></script>
+  <script type="module" src="app.js?v=4"></script>
 </body>
 </html>

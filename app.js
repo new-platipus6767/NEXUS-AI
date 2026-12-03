@@ -1,6 +1,7 @@
-import { NexusCloud } from "./firebase-cloud.js";
+import { NexusCloud } from "./firebase-cloud.js?v=4";
 
 const STORAGE_KEY = "nexus_ai_web_state_v2";
+const GEMINI_KEY_STORAGE = "nexus_gemini_api_key";
 
 const DEFAULT_STUDIO_HTML = `<!DOCTYPE html>
 <html lang="es">
@@ -84,6 +85,25 @@ function saveStateLocal() {
   } catch (_) {}
 }
 
+function getStoredGeminiApiKey() {
+  try {
+    return (localStorage.getItem(GEMINI_KEY_STORAGE) || "").trim();
+  } catch (_) {
+    return "";
+  }
+}
+
+function setStoredGeminiApiKey(key) {
+  try {
+    const clean = (key || "").trim();
+    if (clean) {
+      localStorage.setItem(GEMINI_KEY_STORAGE, clean);
+    } else {
+      localStorage.removeItem(GEMINI_KEY_STORAGE);
+    }
+  } catch (_) {}
+}
+
 // DOM refs
 const authGate = document.getElementById("auth-gate");
 const authErrorBanner = document.getElementById("auth-error-banner");
@@ -106,6 +126,10 @@ const livePreviewFrame = document.getElementById("live-preview-frame");
 const libraryList = document.getElementById("library-threads-list");
 const toolsModal = document.getElementById("tools-modal");
 const serverUrlInput = document.getElementById("server-url-input");
+const apiKeyNotice = document.getElementById("api-key-notice");
+const geminiApiKeyInput = document.getElementById("gemini-api-key-input");
+const geminiKeyStatus = document.getElementById("gemini-key-status");
+const btnClearGeminiKey = document.getElementById("btn-clear-gemini-key");
 
 const STARTERS_BY_MODE = {
   RESEARCH: [
@@ -130,7 +154,6 @@ const STARTERS_BY_MODE = {
 function getServerBaseUrl() {
   const custom = (state.serverUrl || "").trim().replace(/\/+$/, "");
   if (custom) return custom;
-  // Same-origin if running over http/https (works automatically with node server.js)
   if (window.location.protocol.startsWith("http")) {
     return window.location.origin;
   }
@@ -197,30 +220,51 @@ async function pushThreadToNodeServer(thread) {
   } catch (_) {}
 }
 
+function updateApiKeyUi() {
+  const savedKey = getStoredGeminiApiKey();
+  const hasKey = Boolean(savedKey);
+  if (geminiApiKeyInput && geminiApiKeyInput.value !== savedKey) {
+    geminiApiKeyInput.value = savedKey;
+  }
+  if (apiKeyNotice) {
+    apiKeyNotice.classList.toggle("hidden", hasKey || nodeServerInfo.serverAiReady);
+  }
+  if (geminiKeyStatus) {
+    geminiKeyStatus.textContent = hasKey
+      ? `API Key guardada (${savedKey.slice(0, 6)}••••)`
+      : "Sin API Key configurada";
+    geminiKeyStatus.className = `key-status-pill ${hasKey ? "ready" : "missing"}`;
+  }
+  if (btnClearGeminiKey) {
+    btnClearGeminiKey.classList.toggle("hidden", !hasKey);
+  }
+}
+
 function updateSyncStatusUi() {
+  updateApiKeyUi();
+  const hasKey = Boolean(getStoredGeminiApiKey());
   if (cloudUser) {
-    syncBadge.textContent = "☁️ Cloud Firestore";
+    syncBadge.textContent = hasKey ? "☁️ Cloud + Gemini" : "☁️ Cloud (Falta Key)";
     syncBadge.className = "status-badge online";
     googleAccountLabel.textContent = `Google: ${cloudUser.email || cloudUser.displayName}`;
     cloudStatusDetail.textContent =
-      "Conectado a Firebase Cloud Firestore y Firebase AI Logic. Tus datos se guardan en el servidor y se sincronizan con la APK.";
+      "Conectado a Cloud Firestore para sincronizar tus chats y proyectos. El chat usa tu API Key de Gemini directa.";
     librarySyncSubtitle.textContent = "Sincronizado en tiempo real con Firebase Cloud Firestore.";
     document.getElementById("btn-connect-google").textContent = "Conectado ✓";
   } else if (nodeServerInfo.available) {
     syncBadge.textContent = "🖥️ Servidor Node";
     syncBadge.className = "status-badge online";
     googleAccountLabel.textContent = "Sin cuenta Google (usando servidor Node)";
-    cloudStatusDetail.textContent = `Conectado al servidor backend (${nodeServerInfo.baseUrl}). Los chats y proyectos se guardan en el servidor.`;
+    cloudStatusDetail.textContent = `Conectado al servidor backend (${nodeServerInfo.baseUrl}).`;
     librarySyncSubtitle.textContent = "Guardado en el servidor backend.";
     document.getElementById("btn-connect-google").textContent = "Conectar con Google";
   } else {
-    syncBadge.textContent = "☁️ Firebase AI";
+    syncBadge.textContent = hasKey ? "✦ Gemini Directo" : "⚠️ Falta API Key";
     syncBadge.className = "status-badge online";
-    googleAccountLabel.textContent = "Modo Dev (inicia con Google para guardar en Cloud)";
+    googleAccountLabel.textContent = "Modo local (opcional: conecta Google para sincronizar)";
     cloudStatusDetail.textContent =
-      "Inicia sesión con Google para guardar tus chats y código en Firebase Cloud Firestore, o ejecuta node server.js para almacenamiento en servidor propio.";
-    librarySyncSubtitle.textContent =
-      "Conecta Google para guardar en Cloud Firestore (actualmente caché local).";
+      "Tus chats se guardan en localStorage. Opcionalmente conecta Google para sincronizar en Cloud Firestore.";
+    librarySyncSubtitle.textContent = "Guardado localmente en tu navegador.";
     document.getElementById("btn-connect-google").textContent = "Conectar con Google";
   }
 }
@@ -269,7 +313,7 @@ function ensureThread(firstPrompt) {
       id: `thr_${Date.now()}`,
       title: (firstPrompt || "Nueva conversación").slice(0, 60),
       mode: state.mode || "RESEARCH",
-      modelName: document.getElementById("model-select")?.value || "gemini-3.8-flash",
+      modelName: document.getElementById("model-select")?.value || "gemini-2.5-flash",
       updatedAt: new Date().toLocaleString(),
       messages: []
     };
@@ -426,6 +470,18 @@ function renderMessages() {
       bubble.appendChild(document.createTextNode(content.slice(lastIdx)));
     }
 
+    if (msg.needsApiKey) {
+      const btnWrap = document.createElement("div");
+      btnWrap.style.marginTop = "10px";
+      const goBtn = document.createElement("button");
+      goBtn.type = "button";
+      goBtn.className = "btn-primary-sm";
+      goBtn.textContent = "🔑 Pegar API Key en Ajustes";
+      goBtn.addEventListener("click", openSettingsForApiKey);
+      btnWrap.appendChild(goBtn);
+      bubble.appendChild(btnWrap);
+    }
+
     row.appendChild(bubble);
     messagesList.appendChild(row);
   });
@@ -475,10 +531,135 @@ function escapeHtml(str) {
   );
 }
 
-async function queryServerOrFirebaseAi(promptText, attachments, history) {
-  const modelId = document.getElementById("model-select").value || "gemini-3.8-flash";
+function resolveOfficialGeminiModel(selectedId) {
+  const allowed = ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash", "gemini-2.0-flash-lite"];
+  if (allowed.includes(selectedId)) return selectedId;
+  return "gemini-2.5-flash";
+}
 
-  // 1. Try dedicated Node server AI proxy if available and configured
+async function callOfficialGeminiRest({ apiKey, modelId, mode, promptText, attachments, history }) {
+  const model = resolveOfficialGeminiModel(modelId);
+  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+    model
+  )}:generateContent?key=${encodeURIComponent(apiKey)}`;
+
+  const systemInstructionText =
+    mode === "CODE"
+      ? "Eres NE><US AI Architect. Responde en español y entrega código web completo y funcional dentro de bloques ```html."
+      : mode === "DATA"
+      ? "Eres NE><US AI Data Analyst. Analiza datos con claridad, tablas y métricas clave en español."
+      : "Eres NE><US AI, un asistente experto. Responde con claridad y rigor técnico en el idioma del usuario.";
+
+  const contents = [];
+  if (Array.isArray(history) && history.length > 0) {
+    history
+      .filter((m) => m && !m.needsApiKey && !String(m.id || "").startsWith("msg_err_"))
+      .slice(-10)
+      .forEach((m) => {
+        contents.push({
+          role: m.role === "user" ? "user" : "model",
+          parts: [{ text: String(m.content || "") }]
+        });
+      });
+  }
+
+  const currentParts = [];
+  const prefix = state.deepResearch
+    ? `[Modo ${mode} · Deep Research] `
+    : `[Modo ${mode}] `;
+  currentParts.push({ text: `${prefix}${promptText || "Analiza los archivos adjuntos."}` });
+
+  for (const att of attachments || []) {
+    if (att.dataUrl && att.type && att.type.startsWith("image/")) {
+      const base64 = att.dataUrl.split(",")[1];
+      if (base64) {
+        currentParts.push({
+          inline_data: {
+            mime_type: att.type,
+            data: base64
+          }
+        });
+      }
+    } else if (att.textContent) {
+      currentParts.push({
+        text: `\n[Archivo adjunto: ${att.name}]\n${att.textContent.slice(0, 15000)}`
+      });
+    }
+  }
+
+  contents.push({ role: "user", parts: currentParts });
+
+  const baseBody = {
+    system_instruction: {
+      parts: [{ text: systemInstructionText }]
+    },
+    contents
+  };
+
+  if (state.webSearch || state.deepResearch) {
+    baseBody.tools = [{ google_search: {} }];
+  }
+
+  let res = await fetch(endpoint, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(baseBody)
+  });
+
+  // Fallback without search tool if a key/model combination rejects tools
+  if (!res.ok && baseBody.tools) {
+    delete baseBody.tools;
+    res = await fetch(endpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(baseBody)
+    });
+  }
+
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const errMsg = data?.error?.message || `HTTP ${res.status}`;
+    throw new Error(errMsg);
+  }
+
+  const parts = data?.candidates?.[0]?.content?.parts || [];
+  let text = parts.map((p) => p.text || "").join("").trim();
+  const groundingChunks = data?.candidates?.[0]?.groundingMetadata?.groundingChunks || [];
+  if (groundingChunks.length > 0) {
+    const links = groundingChunks
+      .map((c) => c?.web)
+      .filter((w) => w && w.uri)
+      .slice(0, 5)
+      .map((w, i) => `[${i + 1}] ${w.title || w.uri} (${w.uri})`);
+    if (links.length > 0) {
+      text += `\n\nFuentes:\n${links.join("\n")}`;
+    }
+  }
+
+  if (!text) {
+    throw new Error("El modelo no devolvió texto.");
+  }
+
+  return { text, modelUsed: model };
+}
+
+async function queryGeminiDirectOrNode(promptText, attachments, history) {
+  const modelId = document.getElementById("model-select")?.value || "gemini-2.5-flash";
+  const apiKey = getStoredGeminiApiKey();
+
+  // 1. Direct official Gemini API call using user's API key stored in localStorage
+  if (apiKey) {
+    return await callOfficialGeminiRest({
+      apiKey,
+      modelId,
+      mode: state.mode,
+      promptText,
+      attachments,
+      history
+    });
+  }
+
+  // 2. Optional Node backend proxy if explicitly running & configured
   if (nodeServerInfo.available && nodeServerInfo.serverAiReady) {
     const res = await fetch(`${nodeServerInfo.baseUrl}/api/ai/chat`, {
       method: "POST",
@@ -496,14 +677,18 @@ async function queryServerOrFirebaseAi(promptText, attachments, history) {
     }
   }
 
-  // 2. Call Firebase AI Logic Web SDK directly (same project as Android app)
-  return await NexusCloud.generateWithFirebaseAi({
-    modelId,
-    mode: state.mode,
-    promptText,
-    attachments,
-    history
-  });
+  // 3. No API key configured yet
+  const err = new Error("MISSING_GEMINI_API_KEY");
+  err.code = "MISSING_GEMINI_API_KEY";
+  throw err;
+}
+
+function openSettingsForApiKey() {
+  switchTab("view-settings");
+  setTimeout(() => {
+    geminiApiKeyInput?.focus();
+    geminiApiKeyInput?.scrollIntoView({ behavior: "smooth", block: "center" });
+  }, 80);
 }
 
 async function sendCurrentPrompt() {
@@ -530,7 +715,23 @@ async function sendCurrentPrompt() {
   saveStateLocal();
   renderMessages();
 
-  // Persist user message to server (Firestore + Node if available)
+  // If there is no API key yet (and no Node proxy), guide the user cleanly without any App Check error
+  if (!getStoredGeminiApiKey() && !(nodeServerInfo.available && nodeServerInfo.serverAiReady)) {
+    thread.messages.push({
+      id: `msg_key_notice_${Date.now()}`,
+      role: "assistant",
+      needsApiKey: true,
+      content:
+        "🔑 Aún no has configurado tu API Key de Gemini.\n\n" +
+        "Ve a Ajustes (\"Ajustes & Servidor\") y pega tu API Key de Google AI Studio. " +
+        "Se guardará en localStorage y el chat funcionará directamente en GitHub Pages."
+    });
+    saveStateLocal();
+    renderMessages();
+    return;
+  }
+
+  // Persist user message if Cloud Firestore or Node server is connected
   if (cloudUser) {
     NexusCloud.saveThreadAndMessage({
       thread,
@@ -540,17 +741,16 @@ async function sendCurrentPrompt() {
   }
   pushThreadToNodeServer(thread);
 
-  // Temporary thinking bubble
   const thinkingMsg = {
     id: `msg_thinking_${Date.now()}`,
     role: "assistant",
-    content: "⏳ Generando respuesta en el servidor..."
+    content: "⏳ Consultando a Gemini..."
   };
   thread.messages.push(thinkingMsg);
   renderMessages();
 
   try {
-    const result = await queryServerOrFirebaseAi(text, attachmentsCopy, historyBefore);
+    const result = await queryGeminiDirectOrNode(text, attachmentsCopy, historyBefore);
     thread.messages.pop();
     const aiMsg = {
       id: `msg_a_${Date.now()}`,
@@ -575,21 +775,14 @@ async function sendCurrentPrompt() {
   } catch (err) {
     thread.messages.pop();
     const rawMsg = String(err?.message || err || "");
-    const domainHost = window.location.hostname;
-    let friendlyError;
-    if (/app check|401|unauthenticated/i.test(rawMsg)) {
-      friendlyError =
-        `El servidor Firebase AI Logic rechazó el token de App Check para este dominio web (${domainHost}).\n\n` +
-        `Soluciones sin pedir API local:\n` +
-        `1. Registra ${domainHost} en Firebase Console → App Check / reCAPTCHA Enterprise para el proyecto gen-lang-client-0170236143.\n` +
-        `2. O inicia el servidor incluido (node server.js) con GEMINI_API_KEY en el servidor y conéctalo en Ajustes.`;
-    } else {
-      friendlyError = `Error de conexión con el servidor IA: ${rawMsg}`;
-    }
+    const isMissingKey = err?.code === "MISSING_GEMINI_API_KEY" || rawMsg === "MISSING_GEMINI_API_KEY";
     thread.messages.push({
       id: `msg_err_${Date.now()}`,
       role: "assistant",
-      content: friendlyError
+      needsApiKey: isMissingKey,
+      content: isMissingKey
+        ? "🔑 Falta tu API Key de Gemini. Pégala en Ajustes → Ajustes & Servidor para continuar."
+        : `No se pudo obtener respuesta de Gemini (${rawMsg}). Verifica que tu API Key en Ajustes sea válida.`
     });
     saveStateLocal();
     renderMessages();
@@ -628,6 +821,9 @@ function switchTab(tabId) {
   if (tabId === "view-studio") {
     codeEditorTextarea.value = state.studioCode || DEFAULT_STUDIO_HTML;
     updateStudioPreview();
+  }
+  if (tabId === "view-settings") {
+    updateApiKeyUi();
   }
 }
 
@@ -676,7 +872,6 @@ function attachCloudSubscriptions(user) {
   NexusCloud.ensureUserProfile(user, state).catch(() => {});
   unsubscribeCloudThreads = NexusCloud.subscribeThreads(
     (cloudThreads) => {
-      // Preserve loaded messages for any already-opened thread
       const msgCache = new Map(state.threads.map((t) => [t.id, t.messages]));
       state.threads = cloudThreads.map((ct) => ({
         ...ct,
@@ -723,6 +918,8 @@ document.getElementById("btn-sign-out").addEventListener("click", async () => {
 document.querySelectorAll(".dock-item").forEach((btn) => {
   btn.addEventListener("click", () => switchTab(btn.dataset.tab));
 });
+
+document.getElementById("btn-notice-go-settings")?.addEventListener("click", openSettingsForApiKey);
 
 document.querySelectorAll(".mode-pill[data-mode]").forEach((pill) => {
   pill.addEventListener("click", () => {
@@ -855,7 +1052,7 @@ document.getElementById("btn-studio-save-cloud").addEventListener("click", async
     await pushThreadToNodeServer(getActiveThread() || { id: "studio_sync", title: "Studio", messages: [] });
     savedRemote = true;
   }
-  alert(savedRemote ? "Proyecto guardado en el servidor." : "Guardado localmente. Conecta Google para guardar en Cloud Firestore.");
+  alert(savedRemote ? "Proyecto guardado en el servidor." : "Guardado localmente en el navegador.");
 });
 document.getElementById("btn-studio-reset").addEventListener("click", () => {
   state.studioCode = DEFAULT_STUDIO_HTML;
@@ -867,7 +1064,29 @@ document.getElementById("btn-studio-download").addEventListener("click", () => {
   downloadFile("nexus_studio_app.html", codeEditorTextarea.value || DEFAULT_STUDIO_HTML);
 });
 
-// Settings controls
+// Settings controls — Gemini API Key (saved directly in localStorage)
+document.getElementById("btn-toggle-key-vis")?.addEventListener("click", () => {
+  if (!geminiApiKeyInput) return;
+  geminiApiKeyInput.type = geminiApiKeyInput.type === "password" ? "text" : "password";
+});
+
+document.getElementById("btn-save-gemini-key")?.addEventListener("click", () => {
+  const raw = (geminiApiKeyInput?.value || "").trim();
+  if (!raw) {
+    alert("Pega una API Key de Gemini válida antes de guardar.");
+    return;
+  }
+  setStoredGeminiApiKey(raw);
+  updateSyncStatusUi();
+  alert("API Key de Gemini guardada en localStorage. Ya puedes usar el chat directamente.");
+});
+
+btnClearGeminiKey?.addEventListener("click", () => {
+  setStoredGeminiApiKey("");
+  if (geminiApiKeyInput) geminiApiKeyInput.value = "";
+  updateSyncStatusUi();
+});
+
 document.querySelectorAll("[data-theme-set]").forEach((btn) => {
   btn.addEventListener("click", () => {
     state.theme = btn.dataset.themeSet;
@@ -920,7 +1139,7 @@ document.querySelectorAll(".tool-card").forEach((card) => {
   });
 });
 
-// Firebase Auth listener
+// Firebase Auth listener (solo Auth + Firestore opcional, sin App Check ni Firebase AI)
 NexusCloud.init((user) => {
   cloudUser = user;
   if (user) {
@@ -931,10 +1150,6 @@ NexusCloud.init((user) => {
   syncAuthView();
   renderMessages();
 });
-
-if ("serviceWorker" in navigator) {
-  navigator.serviceWorker.register("sw.js").catch(() => {});
-}
 
 // Init
 applyTheme();
