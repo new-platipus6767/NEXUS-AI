@@ -32,7 +32,7 @@ import {
 
 // Configuración sincronizada con app/google-services.json y firebase_applet_config.xml
 const FIREBASE_CONFIG = {
-  apiKey: "AIzaSyAtXYSe_2Ii3E_qlfoRnnskTHFspGxphGg",
+  apiKey: "AIzaSyAtXYSe_2Ii3E_qlfoRnnskTHFSpGxphGg",
   authDomain: "gen-lang-client-0170236143.firebaseapp.com",
   projectId: "gen-lang-client-0170236143",
   storageBucket: "gen-lang-client-0170236143.firebasestorage.app",
