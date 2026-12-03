@@ -1,8 +1,9 @@
-import { NexusCloud } from "./firebase-cloud.js?v=11";
+import { NexusCloud } from "./firebase-cloud.js?v=12";
 
 const STORAGE_KEY = "nexus_ai_web_state_v2";
 const GEMINI_KEY_STORAGE = "nexus_gemini_api_key";
 const GEMINI_KEY2_STORAGE = "nexus_gemini_api_key_secondary";
+const COMPAT_KEY_STORAGE = "nexus_compat_api_key";
 const DEFAULT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta";
 
 const DEFAULT_STUDIO_HTML = `<!DOCTYPE html>
@@ -94,6 +95,9 @@ function loadState() {
     jpegQuality: 92,
     alertsEnabled: true,
     accessPin: "",
+    aiProvider: "auto_keyless",
+    compatBaseUrl: "http://localhost:11434/v1",
+    compatModel: "llama3.2",
     mode: "RESEARCH",
     webSearch: false,
     deepResearch: false,
@@ -193,6 +197,25 @@ function setStoredSecondaryApiKey(key) {
   } catch (_) {}
 }
 
+function getStoredCompatApiKey() {
+  try {
+    return (localStorage.getItem(COMPAT_KEY_STORAGE) || "").trim();
+  } catch (_) {
+    return "";
+  }
+}
+
+function setStoredCompatApiKey(key) {
+  try {
+    const clean = (key || "").trim();
+    if (clean) {
+      localStorage.setItem(COMPAT_KEY_STORAGE, clean);
+    } else {
+      localStorage.removeItem(COMPAT_KEY_STORAGE);
+    }
+  } catch (_) {}
+}
+
 function getGeminiApiBaseUrl() {
   const custom = (state.geminiEndpoint || "").trim().replace(/\/+$/, "");
   if (custom && /^https?:\/\//i.test(custom)) return custom;
@@ -249,6 +272,11 @@ const geminiKey2Status = document.getElementById("gemini-key2-status");
 const btnClearGeminiKey2 = document.getElementById("btn-clear-gemini-key2");
 const geminiKeyPrioritySelect = document.getElementById("gemini-key-priority");
 const geminiEndpointInput = document.getElementById("gemini-endpoint-input");
+const aiProviderSelect = document.getElementById("ai-provider-select");
+const compatProviderBox = document.getElementById("compat-provider-box");
+const compatBaseUrlInput = document.getElementById("compat-base-url");
+const compatModelInput = document.getElementById("compat-model-input");
+const compatApiKeyInput = document.getElementById("compat-api-key-input");
 
 const STARTERS_BY_MODE = {
   RESEARCH: [
@@ -342,9 +370,11 @@ async function pushThreadToNodeServer(thread) {
 function updateApiKeyUi() {
   const savedKey = getStoredGeminiApiKey();
   const savedKey2 = getStoredSecondaryApiKey();
+  const savedCompatKey = getStoredCompatApiKey();
   const hasKey = Boolean(savedKey);
   const hasKey2 = Boolean(savedKey2);
   const hasAny = hasKey || hasKey2;
+  const provider = state.aiProvider || "auto_keyless";
 
   if (geminiApiKeyInput && geminiApiKeyInput.value !== savedKey) {
     geminiApiKeyInput.value = savedKey;
@@ -358,9 +388,25 @@ function updateApiKeyUi() {
   if (geminiEndpointInput && geminiEndpointInput.value !== (state.geminiEndpoint || "")) {
     geminiEndpointInput.value = state.geminiEndpoint || "";
   }
+  if (aiProviderSelect) {
+    aiProviderSelect.value = provider;
+  }
+  if (compatProviderBox) {
+    compatProviderBox.classList.toggle("hidden", provider !== "openai_compat");
+  }
+  if (compatBaseUrlInput && compatBaseUrlInput.value !== (state.compatBaseUrl || "http://localhost:11434/v1")) {
+    compatBaseUrlInput.value = state.compatBaseUrl || "http://localhost:11434/v1";
+  }
+  if (compatModelInput && compatModelInput.value !== (state.compatModel || "llama3.2")) {
+    compatModelInput.value = state.compatModel || "llama3.2";
+  }
+  if (compatApiKeyInput && compatApiKeyInput.value !== savedCompatKey) {
+    compatApiKeyInput.value = savedCompatKey;
+  }
 
   if (apiKeyNotice) {
-    apiKeyNotice.classList.toggle("hidden", hasAny || nodeServerInfo.serverAiReady);
+    const needsGeminiNotice = provider === "gemini" && !hasAny && !nodeServerInfo.serverAiReady;
+    apiKeyNotice.classList.toggle("hidden", !needsGeminiNotice);
   }
   if (geminiKeyStatus) {
     geminiKeyStatus.textContent = hasKey
@@ -382,9 +428,26 @@ function updateApiKeyUi() {
   }
 }
 
+function getActiveEngineLabel() {
+  const provider = state.aiProvider || "auto_keyless";
+  const hasKey = hasAnyGeminiApiKey();
+  if (provider === "browser_local") return { icon: "memory", label: "IA Local" };
+  if (provider === "openai_compat") return { icon: "hub", label: "OpenAI / Ollama" };
+  if (provider === "keyless_free") return { icon: "auto_awesome", label: "IA Sin Key" };
+  if (provider === "gemini") {
+    return hasKey
+      ? { icon: "auto_awesome", label: "Gemini Directo" }
+      : { icon: "key", label: "Falta Key Gemini" };
+  }
+  return hasKey
+    ? { icon: "auto_awesome", label: "Gemini Directo" }
+    : { icon: "auto_awesome", label: "IA Sin Key" };
+}
+
 function updateSyncStatusUi() {
   updateApiKeyUi();
   const hasKey = hasAnyGeminiApiKey();
+  const engine = getActiveEngineLabel();
   const summaryEl = document.getElementById("settings-account-summary");
   if (state.forcedOffline) {
     syncBadge.innerHTML = `${msIconHtml("cloud_off")}<span>Modo Offline</span>`;
@@ -394,13 +457,11 @@ function updateSyncStatusUi() {
     librarySyncSubtitle.textContent = "Modo Offline: guardado localmente en tu navegador.";
     document.getElementById("btn-connect-google").textContent = "Modo Offline activo";
   } else if (cloudUser) {
-    syncBadge.innerHTML = hasKey
-      ? `${msIconHtml("cloud_done")}<span>Cloud + Gemini</span>`
-      : `${msIconHtml("cloud_done")}<span>Cloud (Falta Key)</span>`;
+    syncBadge.innerHTML = `${msIconHtml("cloud_done")}<span>Cloud + ${engine.label}</span>`;
     syncBadge.className = "status-badge online";
     googleAccountLabel.textContent = `Google: ${cloudUser.email || cloudUser.displayName}`;
     cloudStatusDetail.textContent =
-      "Conectado a Cloud Firestore para sincronizar tus chats y proyectos. El chat usa tus API Keys de Gemini directas.";
+      "Conectado a Cloud Firestore para sincronizar tus chats y proyectos. El motor de IA funciona sin API Key o con tu clave opcional.";
     librarySyncSubtitle.textContent = "Sincronizado en tiempo real con Firebase Cloud Firestore.";
     document.getElementById("btn-connect-google").textContent = "Conectado";
   } else if (nodeServerInfo.available) {
@@ -411,20 +472,20 @@ function updateSyncStatusUi() {
     librarySyncSubtitle.textContent = "Guardado en el servidor backend.";
     document.getElementById("btn-connect-google").textContent = "Conectar con Google";
   } else {
-    syncBadge.innerHTML = hasKey
-      ? `${msIconHtml("auto_awesome")}<span>Gemini Directo</span>`
-      : `${msIconHtml("key")}<span>Falta API Key</span>`;
+    syncBadge.innerHTML = `${msIconHtml(engine.icon)}<span>${engine.label}</span>`;
     syncBadge.className = "status-badge online";
-    googleAccountLabel.textContent = "Modo local (opcional: conecta Google para sincronizar)";
+    googleAccountLabel.textContent = hasKey
+      ? "Modo local · Gemini Key activa (opcional: conecta Google para Cloud)"
+      : "IA gratuita integrada lista sin API Key (opcional: conecta Google para Cloud)";
     cloudStatusDetail.textContent =
-      "Tus chats se guardan en localStorage. Opcionalmente conecta Google para sincronizar en Cloud Firestore.";
+      "Tus chats se guardan en localStorage. La IA responde directamente sin clave de Gemini ni Google AI Studio.";
     librarySyncSubtitle.textContent = "Guardado localmente en tu navegador.";
     document.getElementById("btn-connect-google").textContent = "Conectar con Google";
   }
   if (summaryEl) {
     summaryEl.textContent = cloudUser
-      ? `Cuenta conectada: ${cloudUser.email || cloudUser.displayName} · Sincronización activa`
-      : "Modo Developer / Local activo · Configuración guardada en este navegador.";
+      ? `Cuenta conectada: ${cloudUser.email || cloudUser.displayName} · Motor: ${engine.label}`
+      : `Modo Local activo · Motor: ${engine.label} · Guardado en este navegador.`;
   }
 }
 
@@ -1080,6 +1141,41 @@ function convertSvgToRaster(svgCode, { scale = 2, quality = 0.92 } = {}) {
   });
 }
 
+async function convertBlobToPngAndJpg(blob) {
+  return new Promise((resolve) => {
+    try {
+      const url = URL.createObjectURL(blob);
+      const img = new Image();
+      img.onload = () => {
+        try {
+          const width = img.naturalWidth || 1024;
+          const height = img.naturalHeight || 1024;
+          const canvas = document.createElement("canvas");
+          canvas.width = width;
+          canvas.height = height;
+          const ctx = canvas.getContext("2d");
+          ctx.drawImage(img, 0, 0, width, height);
+          const pngDataUrl = canvas.toDataURL("image/png");
+          const quality = Number(state.jpegQuality || 92) / 100;
+          const jpgDataUrl = canvas.toDataURL("image/jpeg", quality);
+          URL.revokeObjectURL(url);
+          resolve({ pngDataUrl, jpgDataUrl, width, height });
+        } catch (_) {
+          URL.revokeObjectURL(url);
+          resolve(null);
+        }
+      };
+      img.onerror = () => {
+        URL.revokeObjectURL(url);
+        resolve(null);
+      };
+      img.src = url;
+    } catch (_) {
+      resolve(null);
+    }
+  });
+}
+
 function downloadDataUrlAsFormat(dataUrl, mimeType = "image/png", ext = "png", baseName = "") {
   const stamp = baseName ? baseName.replace(/\.[a-z0-9]+$/i, "") : `nexus_imagen_${Date.now()}`;
   const isTargetPng = mimeType === "image/png" && dataUrl.startsWith("data:image/png");
@@ -1625,11 +1721,407 @@ async function callOfficialGeminiRest({
   };
 }
 
+function buildSharedSystemInstruction(mode, wantsImage = false) {
+  const baseInstruction = wantsImage
+    ? "Eres NE><US AI Illustrator. Crea una ilustración vectorial detallada, colorida y bien dibujada en SVG válido dentro de un bloque ```svg (con viewBox='0 0 800 500' y fondo completo). Sé breve fuera del bloque: explica en 1 frase que ya puede descargarla directamente en PNG, JPG o SVG."
+    : mode === "CODE"
+    ? "Eres NE><US AI Architect. Responde en español y entrega código web completo y funcional dentro de bloques ```html."
+    : mode === "DATA"
+    ? "Eres NE><US AI Data Analyst. Analiza datos con claridad, tablas y métricas clave en español."
+    : "Eres NE><US AI, un asistente experto. Responde con claridad y rigor técnico en el idioma del usuario.";
+  const customExtra = (state.customSystemPrompt || "").trim();
+  return customExtra
+    ? `${baseInstruction}\n\nInstrucciones personalizadas del usuario: ${customExtra}`
+    : baseInstruction;
+}
+
+async function autoConvertSvgsInText(text, onProgress) {
+  const svgBlocks = state.autoConvertSvg === false ? [] : extractSvgCodeBlocks(text);
+  const autoConvertedImages = [];
+  if (svgBlocks.length > 0) {
+    onProgress?.("Convirtiendo SVG a PNG y JPEG...");
+    const scale = Number(state.svgDefaultScale || 2);
+    const quality = Number(state.jpegQuality || 92) / 100;
+    for (const rawSvg of svgBlocks.slice(0, 3)) {
+      const converted = await convertSvgToRaster(rawSvg, { scale, quality });
+      if (converted) {
+        autoConvertedImages.push({
+          mimeType: "image/png",
+          dataUrl: converted.pngDataUrl,
+          jpgDataUrl: converted.jpgDataUrl,
+          svgCode: converted.cleanSvg,
+          autoConvertedFromSvg: true
+        });
+      }
+    }
+  }
+  return autoConvertedImages;
+}
+
+function buildOpenAiMessages({ mode, promptText, attachments, history, wantsImage = false, includeVision = true }) {
+  const messages = [
+    { role: "system", content: buildSharedSystemInstruction(mode, wantsImage) }
+  ];
+
+  if (Array.isArray(history) && history.length > 0) {
+    history
+      .filter(
+        (m) =>
+          m &&
+          !m.needsApiKey &&
+          !String(m.id || "").startsWith("msg_err_") &&
+          !String(m.id || "").startsWith("msg_thinking_")
+      )
+      .slice(-8)
+      .forEach((m) => {
+        messages.push({
+          role: m.role === "user" ? "user" : "assistant",
+          content: String(m.content || "")
+        });
+      });
+  }
+
+  const prefix = state.deepResearch
+    ? `[Modo ${mode} · Deep Research] `
+    : `[Modo ${mode}] `;
+  let userText = `${prefix}${promptText || "Analiza los archivos adjuntos."}`;
+  const imageParts = [];
+
+  for (const att of attachments || []) {
+    if (att.dataUrl && att.type && att.type.startsWith("image/")) {
+      if (includeVision) {
+        imageParts.push({ type: "image_url", image_url: { url: att.dataUrl } });
+      } else {
+        userText += `\n[Imagen adjunta: ${att.name || "imagen"}]`;
+      }
+    } else if (att.textContent) {
+      userText += `\n\n[Archivo adjunto: ${att.name}]\n${att.textContent.slice(0, 12000)}`;
+    }
+  }
+
+  if (imageParts.length > 0) {
+    messages.push({
+      role: "user",
+      content: [{ type: "text", text: userText }, ...imageParts]
+    });
+  } else {
+    messages.push({ role: "user", content: userText });
+  }
+  return messages;
+}
+
+async function sleepWithAbort(ms, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      const cancelErr = new Error("Solicitud cancelada.");
+      cancelErr.code = "USER_CANCELLED";
+      reject(cancelErr);
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      const cancelErr = new Error("Solicitud cancelada.");
+      cancelErr.code = "USER_CANCELLED";
+      reject(cancelErr);
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+async function getBrowserLocalAiStatus() {
+  const lm = globalThis.LanguageModel || globalThis.ai?.languageModel;
+  if (!lm) return "unavailable";
+  try {
+    if (typeof lm.availability === "function") {
+      return await lm.availability();
+    }
+    if (typeof lm.capabilities === "function") {
+      const cap = await lm.capabilities();
+      return cap?.available || "unavailable";
+    }
+  } catch (_) {}
+  return "unavailable";
+}
+
+async function tryBrowserBuiltInAi({ promptText, mode, attachments, history, signal, onProgress }) {
+  const lm = globalThis.LanguageModel || globalThis.ai?.languageModel;
+  if (!lm) {
+    throw new Error("Tu navegador actual no tiene habilitada la IA local integrada (Chrome LanguageModel).");
+  }
+  const avail = await getBrowserLocalAiStatus();
+  if (avail === "unavailable") {
+    throw new Error("La IA local del navegador no está disponible en este dispositivo.");
+  }
+
+  onProgress?.("Procesando con IA Local del navegador (sin API Key)...");
+  const wantsImage = isImageGenerationIntent(mode, promptText, attachments);
+  const sysText = buildSharedSystemInstruction(mode, wantsImage);
+  const recentHistory = (history || [])
+    .filter((m) => m && !m.needsApiKey && !String(m.id || "").startsWith("msg_err_") && !String(m.id || "").startsWith("msg_thinking_"))
+    .slice(-6)
+    .map((m) => `${m.role === "user" ? "Usuario" : "Asistente"}: ${String(m.content || "")}`)
+    .join("\n");
+
+  const attText = (attachments || [])
+    .filter((a) => a.textContent)
+    .map((a) => `[Archivo ${a.name}]\n${a.textContent.slice(0, 8000)}`)
+    .join("\n\n");
+
+  const fullPrompt = [recentHistory, attText, `Usuario: ${promptText || "Hola"}`].filter(Boolean).join("\n\n");
+  const session = await lm.create({
+    initialPrompts: [{ role: "system", content: sysText }],
+    systemPrompt: sysText,
+    temperature: Math.min(1, Math.max(0, Number(state.temperature ?? 0.7))),
+    signal
+  });
+  try {
+    const text = (await session.prompt(fullPrompt, { signal })) || "";
+    const generatedImages = await autoConvertSvgsInText(text, onProgress);
+    return {
+      text: text.trim() || "Sin respuesta del modelo local.",
+      generatedImages: generatedImages.length > 0 ? generatedImages : undefined,
+      modelUsed: "IA Local del Navegador (Offline)"
+    };
+  } finally {
+    session.destroy?.();
+  }
+}
+
+async function callKeylessPublicAi({ promptText, mode, attachments, history, signal, onProgress }) {
+  const wantsImage = isImageGenerationIntent(mode, promptText, attachments);
+  const hasImageAttachment = Array.isArray(attachments) && attachments.some((a) => a.type?.startsWith("image/") && a.dataUrl);
+
+  // 1. Direct real image generation without API key
+  if (wantsImage && !hasImageAttachment) {
+    onProgress?.("Generando imagen sin API Key...");
+    const cleanPrompt = (promptText || "modern liquid glass artwork").trim();
+    const seed = Math.floor(Math.random() * 1000000);
+    const imgUrl = `https://image.pollinations.ai/prompt/${encodeURIComponent(cleanPrompt)}?width=1024&height=1024&nologo=true&seed=${seed}`;
+    try {
+      const imgRes = await fetchWithTimeout(imgUrl, { method: "GET" }, 35000, signal);
+      if (imgRes.ok) {
+        const ct = (imgRes.headers.get("content-type") || "").toLowerCase();
+        if (ct.startsWith("image/")) {
+          const blob = await imgRes.blob();
+          const raster = await convertBlobToPngAndJpg(blob);
+          if (raster) {
+            return {
+              text: `Imagen generada sin API Key para: "${cleanPrompt}"`,
+              generatedImages: [
+                {
+                  mimeType: "image/png",
+                  dataUrl: raster.pngDataUrl,
+                  jpgDataUrl: raster.jpgDataUrl
+                }
+              ],
+              modelUsed: "NE><US Image (Sin Key)"
+            };
+          }
+        }
+      }
+    } catch (err) {
+      if (err?.code === "USER_CANCELLED") throw err;
+    }
+    // Fallback below to SVG generation if raster image endpoint fails
+  }
+
+  // 2. Keyless chat/code/data/SVG via public OpenAI-compatible endpoint
+  const callPollinationsText = async (forceSvg = false) => {
+    const messages = buildOpenAiMessages({
+      mode,
+      promptText,
+      attachments,
+      history,
+      wantsImage: forceSvg,
+      includeVision: hasImageAttachment
+    });
+
+    const payload = {
+      model: hasImageAttachment ? "openai" : "openai-fast",
+      messages,
+      temperature: Number(state.temperature ?? 0.7)
+    };
+
+    for (let attemptIdx = 0; attemptIdx < 2; attemptIdx++) {
+      onProgress?.(
+        forceSvg
+          ? "Creando ilustración SVG → PNG/JPG (sin API Key)..."
+          : "Consultando a NE><US IA (sin API Key)..."
+      );
+
+      let res = await fetchWithTimeout(
+        "https://text.pollinations.ai/openai",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload)
+        },
+        30000,
+        signal
+      );
+
+      if (res.status === 400 && hasImageAttachment) {
+        // Retry cleanly as text-only if image payload exceeds anonymous gateway limits
+        payload.model = "openai-fast";
+        payload.messages = buildOpenAiMessages({
+          mode,
+          promptText,
+          attachments,
+          history,
+          wantsImage: forceSvg,
+          includeVision: false
+        });
+        res = await fetchWithTimeout(
+          "https://text.pollinations.ai/openai",
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload)
+          },
+          30000,
+          signal
+        );
+      }
+
+      if (res.ok) {
+        const data = await res.json().catch(() => null);
+        const text = (
+          data?.choices?.[0]?.message?.content ||
+          data?.content ||
+          ""
+        ).trim();
+        if (!text) {
+          throw new Error("El motor gratuito sin API Key devolvió una respuesta vacía.");
+        }
+        const generatedImages = await autoConvertSvgsInText(text, onProgress);
+        return {
+          text,
+          generatedImages: generatedImages.length > 0 ? generatedImages : undefined,
+          modelUsed: "NE><US IA Gratuita (Sin Key)"
+        };
+      }
+
+      const errData = await res.json().catch(() => ({}));
+      const errMsg = errData?.error?.message || `HTTP ${res.status}`;
+      const waitMatch = String(errMsg).match(/retry after\s+(\d+)\s*s/i);
+      const waitSec = waitMatch ? Number(waitMatch[1]) : 0;
+
+      if ((res.status === 402 || res.status === 429) && attemptIdx === 0 && waitSec > 0 && waitSec <= 12) {
+        onProgress?.(`Límite público temporal; esperando ${waitSec}s para reintentar...`);
+        await sleepWithAbort((waitSec + 1) * 1000, signal);
+        continue;
+      }
+
+      if (res.status === 402 || res.status === 429) {
+        throw new Error(
+          `El motor público gratuito pide esperar ${waitSec || 35}s entre peticiones por IP. ` +
+          `Puedes volver a enviar en unos segundos, activar Ollama/IA Local en Ajustes o usar tu propia Key opcional.`
+        );
+      }
+      throw new Error(errMsg);
+    }
+    throw new Error("No se pudo completar la petición sin clave.");
+  };
+
+  return await callPollinationsText(wantsImage);
+}
+
+async function callOpenAiCompatibleApi({ promptText, mode, attachments, history, signal, onProgress }) {
+  const baseUrl = (state.compatBaseUrl || "http://localhost:11434/v1").trim().replace(/\/+$/, "");
+  const model = (state.compatModel || "llama3.2").trim() || "llama3.2";
+  const apiKey = getStoredCompatApiKey();
+  if (!baseUrl || !/^https?:\/\//i.test(baseUrl)) {
+    throw new Error("Configura una URL válida para Ollama / OpenAI / Groq en Ajustes.");
+  }
+
+  onProgress?.(`Consultando a ${model} (${new URL(baseUrl).host})...`);
+  const headers = { "Content-Type": "application/json" };
+  if (apiKey) headers["Authorization"] = `Bearer ${apiKey}`;
+
+  const wantsImage = isImageGenerationIntent(mode, promptText, attachments);
+  const messages = buildOpenAiMessages({
+    mode,
+    promptText,
+    attachments,
+    history,
+    wantsImage,
+    includeVision: true
+  });
+
+  const res = await fetchWithTimeout(
+    `${baseUrl}/chat/completions`,
+    {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        model,
+        messages,
+        temperature: Number(state.temperature ?? 0.7)
+      })
+    },
+    35000,
+    signal
+  );
+
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data?.error?.message || `HTTP ${res.status}`);
+  }
+  const text = (data?.choices?.[0]?.message?.content || "").trim();
+  if (!text) {
+    throw new Error("El proveedor compatible no devolvió texto.");
+  }
+  const generatedImages = await autoConvertSvgsInText(text, onProgress);
+  return {
+    text,
+    generatedImages: generatedImages.length > 0 ? generatedImages : undefined,
+    modelUsed: model
+  };
+}
+
 async function queryGeminiDirectOrNode(promptText, attachments, history, options = {}) {
   const modelId = document.getElementById("model-select")?.value || state.selectedModel || DEFAULT_GEMINI_MODEL;
   const apiKeys = getConfiguredApiKeys({ forImage: false });
+  const provider = state.aiProvider || "auto_keyless";
 
-  // 1. Direct official Gemini API call using user's API keys stored in localStorage
+  if (provider === "openai_compat") {
+    return await callOpenAiCompatibleApi({
+      promptText,
+      mode: state.mode,
+      attachments,
+      history,
+      signal: options.signal,
+      onProgress: options.onProgress
+    });
+  }
+
+  if (provider === "browser_local") {
+    return await tryBrowserBuiltInAi({
+      promptText,
+      mode: state.mode,
+      attachments,
+      history,
+      signal: options.signal,
+      onProgress: options.onProgress
+    });
+  }
+
+  if (provider === "keyless_free") {
+    return await callKeylessPublicAi({
+      promptText,
+      mode: state.mode,
+      attachments,
+      history,
+      signal: options.signal,
+      onProgress: options.onProgress
+    });
+  }
+
+  // 1. Direct official Gemini API call if user configured optional API keys
   if (apiKeys.length > 0) {
     return await callOfficialGeminiRest({
       apiKeys,
@@ -1666,10 +2158,41 @@ async function queryGeminiDirectOrNode(promptText, attachments, history, options
     }
   }
 
-  // 3. No API key configured yet
-  const err = new Error("MISSING_GEMINI_API_KEY");
-  err.code = "MISSING_GEMINI_API_KEY";
-  throw err;
+  if (provider === "gemini") {
+    const err = new Error("MISSING_GEMINI_API_KEY");
+    err.code = "MISSING_GEMINI_API_KEY";
+    throw err;
+  }
+
+  // 3. Keyless Automatic Mode (no Gemini or Google AI Studio key needed!)
+  const hasImageAtt = Array.isArray(attachments) && attachments.some((a) => a.type?.startsWith("image/"));
+  const wantsImg = isImageGenerationIntent(state.mode, promptText, attachments);
+  if (!wantsImg && !hasImageAtt) {
+    const localAvail = await getBrowserLocalAiStatus();
+    if (localAvail === "available") {
+      try {
+        return await tryBrowserBuiltInAi({
+          promptText,
+          mode: state.mode,
+          attachments,
+          history,
+          signal: options.signal,
+          onProgress: options.onProgress
+        });
+      } catch (err) {
+        if (err?.code === "USER_CANCELLED") throw err;
+      }
+    }
+  }
+
+  return await callKeylessPublicAi({
+    promptText,
+    mode: state.mode,
+    attachments,
+    history,
+    signal: options.signal,
+    onProgress: options.onProgress
+  });
 }
 
 function openSettingsForApiKey() {
@@ -1753,16 +2276,16 @@ async function sendCurrentPrompt() {
     return;
   }
 
-  // If there is no API key yet (and no Node proxy), guide the user cleanly without any App Check error
-  if (!hasAnyGeminiApiKey() && !(nodeServerInfo.available && nodeServerInfo.serverAiReady)) {
+  const provider = state.aiProvider || "auto_keyless";
+  // Only block if the user explicitly picked "Solo Gemini Directo" without providing any Gemini key
+  if (provider === "gemini" && !hasAnyGeminiApiKey() && !(nodeServerInfo.available && nodeServerInfo.serverAiReady)) {
     thread.messages.push({
       id: `msg_key_notice_${Date.now()}`,
       role: "assistant",
       needsApiKey: true,
       content:
-        "Aún no has configurado tu API Key de Gemini.\n\n" +
-        "Ve a Ajustes y pega tu API Key de Google AI Studio. " +
-        "Se guardará en localStorage y el chat funcionará directamente en GitHub Pages."
+        "Seleccionaste el modo 'Solo Gemini Directo' y aún no hay API Key.\n\n" +
+        "Cambia a 'Automático (Sin clave)' en Ajustes para usarlo gratis sin Key, o pega tu clave de Gemini."
     });
     saveStateLocal();
     renderMessages();
@@ -1783,7 +2306,7 @@ async function sendCurrentPrompt() {
   const thinkingMsg = {
     id: thinkingId,
     role: "assistant",
-    content: "Consultando a Gemini..."
+    content: hasAnyGeminiApiKey() ? "Consultando a Gemini..." : "Consultando a NE><US IA (sin API Key)..."
   };
   thread.messages.push(thinkingMsg);
   renderMessages();
@@ -1832,8 +2355,8 @@ async function sendCurrentPrompt() {
             role: "assistant",
             needsApiKey: isMissingKey,
             content: isMissingKey
-              ? "Falta tu API Key de Gemini. Pégala en Ajustes para continuar."
-              : `No se pudo obtener respuesta de Gemini (${rawMsg}). Verifica tu conexión o API Key en Ajustes.`
+              ? "Falta tu API Key de Gemini. Cambia a 'Automático (Sin clave)' o pégala en Ajustes."
+              : `No se pudo obtener respuesta (${rawMsg}). Puedes reintentar o cambiar de motor en Ajustes.`
           }
     );
   } finally {
@@ -2153,6 +2676,11 @@ window.addEventListener("paste", async (e) => {
       target.id === "gemini-api-key-input" ||
       target.id === "gemini-api-key2-input" ||
       target.id === "gemini-endpoint-input" ||
+      target.id === "compat-base-url" ||
+      target.id === "compat-model-input" ||
+      target.id === "compat-api-key-input" ||
+      target.id === "custom-system-prompt" ||
+      target.id === "access-pin-input" ||
       target.id === "server-url-input" ||
       target.id === "svg-conv-code-input");
   if (isSettingsOrStudioInput) return;
@@ -2295,6 +2823,28 @@ document.getElementById("toggle-send-on-enter")?.addEventListener("change", (e) 
 document.getElementById("toggle-autosave-history")?.addEventListener("change", (e) => {
   state.autoSaveHistory = e.target.checked;
   saveStateLocal();
+});
+
+aiProviderSelect?.addEventListener("change", (e) => {
+  state.aiProvider = e.target.value || "auto_keyless";
+  saveStateLocal();
+  updateSyncStatusUi();
+});
+
+document.getElementById("btn-save-compat")?.addEventListener("click", () => {
+  const url = (compatBaseUrlInput?.value || "").trim() || "http://localhost:11434/v1";
+  const model = (compatModelInput?.value || "").trim() || "llama3.2";
+  const key = (compatApiKeyInput?.value || "").trim();
+  if (!/^https?:\/\//i.test(url)) {
+    alert("La URL del proveedor compatible debe empezar por http:// o https://");
+    return;
+  }
+  state.compatBaseUrl = url;
+  state.compatModel = model;
+  setStoredCompatApiKey(key);
+  saveStateLocal();
+  updateSyncStatusUi();
+  alert(`Proveedor compatible guardado (${model}).`);
 });
 
 document.getElementById("btn-toggle-key-vis")?.addEventListener("click", (e) => {
