@@ -1,4 +1,4 @@
-import { NexusCloud } from "./firebase-cloud.js?v=12";
+import { NexusCloud } from "./firebase-cloud.js?v=13";
 
 const STORAGE_KEY = "nexus_ai_web_state_v2";
 const GEMINI_KEY_STORAGE = "nexus_gemini_api_key";
@@ -1891,6 +1891,65 @@ async function tryBrowserBuiltInAi({ promptText, mode, attachments, history, sig
   }
 }
 
+async function tryLlm7KeylessFallback({ mode, promptText, attachments, history, wantsImage, signal, onProgress }) {
+  const modelsToTry = mode === "CODE"
+    ? ["codestral-latest", "gpt-oss:20b", "mistral-Nemo-Instruct-2407"]
+    : ["mistral-Nemo-Instruct-2407", "gpt-oss:20b", "codestral-latest"];
+  const messages = buildOpenAiMessages({
+    mode,
+    promptText,
+    attachments,
+    history,
+    wantsImage,
+    includeVision: false
+  });
+  for (const model of modelsToTry) {
+    if (signal?.aborted) break;
+    try {
+      onProgress?.(`Conectando con motor alternativo (${model})...`);
+      const res = await fetchWithTimeout(
+        "https://api.llm7.io/v1/chat/completions",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            model,
+            messages,
+            temperature: Number(state.temperature ?? 0.7)
+          })
+        },
+        22000,
+        signal
+      );
+      if (res.ok) {
+        const data = await res.json().catch(() => null);
+        const text = (data?.choices?.[0]?.message?.content || "").trim();
+        if (text) {
+          const generatedImages = await autoConvertSvgsInText(text, onProgress);
+          return {
+            text,
+            generatedImages: generatedImages.length > 0 ? generatedImages : undefined,
+            modelUsed: `${model} (Sin Key)`
+          };
+        }
+      }
+    } catch (err) {
+      if (err?.code === "USER_CANCELLED") throw err;
+    }
+  }
+  return null;
+}
+
+async function waitWithLiveCountdown(totalSeconds, signal, onProgress) {
+  let remaining = Math.max(1, Math.min(48, Math.ceil(totalSeconds)));
+  while (remaining > 0) {
+    onProgress?.(`Turno público gratuito disponible en ${remaining}s...`);
+    const step = Math.min(2, remaining);
+    await sleepWithAbort(step * 1000, signal);
+    remaining -= step;
+  }
+}
+
 async function callKeylessPublicAi({ promptText, mode, attachments, history, signal, onProgress }) {
   const wantsImage = isImageGenerationIntent(mode, promptText, attachments);
   const hasImageAttachment = Array.isArray(attachments) && attachments.some((a) => a.type?.startsWith("image/") && a.dataUrl);
@@ -1900,36 +1959,41 @@ async function callKeylessPublicAi({ promptText, mode, attachments, history, sig
     onProgress?.("Generando imagen sin API Key...");
     const cleanPrompt = (promptText || "modern liquid glass artwork").trim();
     const seed = Math.floor(Math.random() * 1000000);
-    const imgUrl = `https://image.pollinations.ai/prompt/${encodeURIComponent(cleanPrompt)}?width=1024&height=1024&nologo=true&seed=${seed}`;
-    try {
-      const imgRes = await fetchWithTimeout(imgUrl, { method: "GET" }, 35000, signal);
-      if (imgRes.ok) {
-        const ct = (imgRes.headers.get("content-type") || "").toLowerCase();
-        if (ct.startsWith("image/")) {
-          const blob = await imgRes.blob();
-          const raster = await convertBlobToPngAndJpg(blob);
-          if (raster) {
-            return {
-              text: `Imagen generada sin API Key para: "${cleanPrompt}"`,
-              generatedImages: [
-                {
-                  mimeType: "image/png",
-                  dataUrl: raster.pngDataUrl,
-                  jpgDataUrl: raster.jpgDataUrl
-                }
-              ],
-              modelUsed: "NE><US Image (Sin Key)"
-            };
+    const imgCandidates = [
+      `https://image.pollinations.ai/prompt/${encodeURIComponent(cleanPrompt)}?width=1024&height=1024&nologo=true&seed=${seed}`,
+      `https://image.pollinations.ai/prompt/${encodeURIComponent(cleanPrompt)}?model=turbo&width=768&height=768&nologo=true&seed=${seed + 1}`
+    ];
+    for (const imgUrl of imgCandidates) {
+      try {
+        const imgRes = await fetchWithTimeout(imgUrl, { method: "GET" }, 35000, signal);
+        if (imgRes.ok) {
+          const ct = (imgRes.headers.get("content-type") || "").toLowerCase();
+          if (ct.startsWith("image/")) {
+            const blob = await imgRes.blob();
+            const raster = await convertBlobToPngAndJpg(blob);
+            if (raster) {
+              return {
+                text: `Imagen generada sin API Key para: "${cleanPrompt}"`,
+                generatedImages: [
+                  {
+                    mimeType: "image/png",
+                    dataUrl: raster.pngDataUrl,
+                    jpgDataUrl: raster.jpgDataUrl
+                  }
+                ],
+                modelUsed: "NE><US Image (Sin Key)"
+              };
+            }
           }
         }
+      } catch (err) {
+        if (err?.code === "USER_CANCELLED") throw err;
       }
-    } catch (err) {
-      if (err?.code === "USER_CANCELLED") throw err;
     }
-    // Fallback below to SVG generation if raster image endpoint fails
+    // Fallback below to SVG generation -> PNG/JPG if raster image endpoint fails
   }
 
-  // 2. Keyless chat/code/data/SVG via public OpenAI-compatible endpoint
+  // 2. Keyless chat/code/data/SVG via multi-provider public pool
   const callPollinationsText = async (forceSvg = false) => {
     const messages = buildOpenAiMessages({
       mode,
@@ -1953,19 +2017,26 @@ async function callKeylessPublicAi({ promptText, mode, attachments, history, sig
           : "Consultando a NE><US IA (sin API Key)..."
       );
 
-      let res = await fetchWithTimeout(
-        "https://text.pollinations.ai/openai",
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(payload)
-        },
-        30000,
-        signal
-      );
+      let res = null;
+      try {
+        res = await fetchWithTimeout(
+          "https://text.pollinations.ai/openai",
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload)
+          },
+          30000,
+          signal
+        );
+      } catch (err) {
+        if (err?.code === "USER_CANCELLED") throw err;
+        const backup = await tryLlm7KeylessFallback({ mode, promptText, attachments, history, wantsImage: forceSvg, signal, onProgress });
+        if (backup) return backup;
+        throw err;
+      }
 
       if (res.status === 400 && hasImageAttachment) {
-        // Retry cleanly as text-only if image payload exceeds anonymous gateway limits
         payload.model = "openai-fast";
         payload.messages = buildOpenAiMessages({
           mode,
@@ -2001,7 +2072,7 @@ async function callKeylessPublicAi({ promptText, mode, attachments, history, sig
         return {
           text,
           generatedImages: generatedImages.length > 0 ? generatedImages : undefined,
-          modelUsed: "NE><US IA Gratuita (Sin Key)"
+          modelUsed: "NE><US IA Pública (Sin Key)"
         };
       }
 
@@ -2010,19 +2081,20 @@ async function callKeylessPublicAi({ promptText, mode, attachments, history, sig
       const waitMatch = String(errMsg).match(/retry after\s+(\d+)\s*s/i);
       const waitSec = waitMatch ? Number(waitMatch[1]) : 0;
 
-      if ((res.status === 402 || res.status === 429) && attemptIdx === 0 && waitSec > 0 && waitSec <= 12) {
-        onProgress?.(`Límite público temporal; esperando ${waitSec}s para reintentar...`);
-        await sleepWithAbort((waitSec + 1) * 1000, signal);
+      // Try alternative keyless provider immediately before waiting
+      const backup = await tryLlm7KeylessFallback({ mode, promptText, attachments, history, wantsImage: forceSvg, signal, onProgress });
+      if (backup) return backup;
+
+      if ((res.status === 402 || res.status === 429) && attemptIdx === 0 && waitSec > 0 && waitSec <= 46) {
+        await waitWithLiveCountdown(waitSec + 1, signal, onProgress);
         continue;
       }
 
-      if (res.status === 402 || res.status === 429) {
-        throw new Error(
-          `El motor público gratuito pide esperar ${waitSec || 35}s entre peticiones por IP. ` +
-          `Puedes volver a enviar en unos segundos, activar Ollama/IA Local en Ajustes o usar tu propia Key opcional.`
-        );
-      }
-      throw new Error(errMsg);
+      throw new Error(
+        res.status === 402 || res.status === 429
+          ? `Los servidores públicos gratuitos están saturados temporalmente. Reintenta en ${waitSec || 30}s o activa Ollama / IA Local en Ajustes.`
+          : errMsg
+      );
     }
     throw new Error("No se pudo completar la petición sin clave.");
   };
