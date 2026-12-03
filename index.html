@@ -5,9 +5,9 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="theme-color" content="#EFF6FF" />
   <title>NE&gt;&lt;US AI · Web Workspace</title>
-  <link rel="manifest" href="manifest.webmanifest?v=7" />
+  <link rel="manifest" href="manifest.webmanifest?v=8" />
   <link rel="icon" type="image/svg+xml" href="assets/nexus_logo.svg" />
-  <link rel="stylesheet" href="styles.css?v=7" />
+  <link rel="stylesheet" href="styles.css?v=8" />
   <script>
     (function () {
       try {
@@ -19,8 +19,8 @@
                   caches.keys().then(function (keys) {
                     return Promise.all(keys.map(function (k) { return caches.delete(k); }));
                   }).finally(function () {
-                    if (!sessionStorage.getItem("nexus_sw_purged_v7")) {
-                      sessionStorage.setItem("nexus_sw_purged_v7", "1");
+                    if (!sessionStorage.getItem("nexus_sw_purged_v8")) {
+                      sessionStorage.setItem("nexus_sw_purged_v8", "1");
                       window.location.reload();
                     }
                   });
@@ -271,9 +271,9 @@
               <input
                 id="gemini-api-key-input"
                 type="password"
-                placeholder="AIzaSy... (pega tu API Key de Gemini)"
+                placeholder="AIzaSy... (API Key de Google AI Studio)"
                 autocomplete="off"
-                aria-label="API Key de Gemini"
+                aria-label="API Key de Gemini principal"
               />
               <button id="btn-toggle-key-vis" class="btn-secondary" type="button" title="Mostrar u ocultar clave">👁️</button>
               <button id="btn-save-gemini-key" class="btn-primary-sm" type="button">Guardar Key</button>
@@ -281,6 +281,46 @@
             <div class="setting-row" style="padding-bottom:0; margin-top:6px;">
               <span id="gemini-key-status" class="key-status-pill missing">Sin API Key configurada</span>
               <button id="btn-clear-gemini-key" class="btn-danger-sm hidden" type="button">Borrar Key</button>
+            </div>
+          </div>
+
+          <div class="settings-card liquid-glass-panel">
+            <h3>2ª API Key de Gemini / Google Cloud (Opcional)</h3>
+            <p class="muted-text">
+              Añade una segunda API Key de Gemini aparte (por ejemplo de Google Cloud Console con facturación o cuota extra). Si la principal se queda sin cuota, cambia automáticamente a esta clave.
+            </p>
+            <div class="api-key-row">
+              <input
+                id="gemini-api-key2-input"
+                type="password"
+                placeholder="AIzaSy... (2ª API Key de Gemini / Google Cloud)"
+                autocomplete="off"
+                aria-label="Segunda API Key de Gemini"
+              />
+              <button id="btn-toggle-key2-vis" class="btn-secondary" type="button" title="Mostrar u ocultar segunda clave">👁️</button>
+              <button id="btn-save-gemini-key2" class="btn-primary-sm" type="button">Guardar 2ª Key</button>
+            </div>
+            <div class="setting-row" style="margin-top:6px;">
+              <span id="gemini-key2-status" class="key-status-pill missing">Sin 2ª API Key configurada</span>
+              <button id="btn-clear-gemini-key2" class="btn-danger-sm hidden" type="button">Borrar 2ª Key</button>
+            </div>
+            <div class="setting-row">
+              <span>Prioridad de uso</span>
+              <select id="gemini-key-priority" class="sub-chip" aria-label="Prioridad de API Key">
+                <option value="primary_first">Principal primero (2ª como respaldo)</option>
+                <option value="secondary_for_images">2ª Key para Imágenes · Principal para Chat</option>
+                <option value="secondary_first">2ª Key primero (Principal como respaldo)</option>
+              </select>
+            </div>
+            <div class="api-key-row" style="margin-top:8px;">
+              <input
+                id="gemini-endpoint-input"
+                type="url"
+                placeholder="Endpoint personalizado opcional (por defecto: generativelanguage.googleapis.com/v1beta)"
+                autocomplete="off"
+                aria-label="Endpoint Gemini personalizado"
+              />
+              <button id="btn-save-gemini-endpoint" class="btn-secondary" type="button">Aplicar URL</button>
             </div>
           </div>
 
@@ -394,7 +434,7 @@
     </div>
   </div>
 
-  <script type="module" src="firebase-cloud.js?v=7"></script>
-  <script type="module" src="app.js?v=7"></script>
+  <script type="module" src="firebase-cloud.js?v=8"></script>
+  <script type="module" src="app.js?v=8"></script>
 </body>
 </html>
