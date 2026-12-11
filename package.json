@@ -1,0 +1,12 @@
+{
+  "name": "nexus-ai-web",
+  "version": "1.0.0",
+  "description": "NE><US AI Web Workspace con Firebase Auth, Cloud Firestore, Firebase AI Logic y servidor Node.js integrado.",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}

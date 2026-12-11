@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 340 90" width="340" height="90">
+  <defs>
+    <linearGradient id="nexusBlueGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#1D4ED8"/>
+      <stop offset="100%" stop-color="#3B82F6"/>
+    </linearGradient>
+    <linearGradient id="nexusBgGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#EFF6FF"/>
+      <stop offset="100%" stop-color="#DBEAFE"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Outer rectangular box as drawn in user sketch -->
+  <rect x="6" y="6" width="328" height="78" rx="12" fill="url(#nexusBgGrad)" stroke="url(#nexusBlueGrad)" stroke-width="4.5"/>
+  <rect x="11" y="11" width="318" height="68" rx="8" fill="none" stroke="#93C5FD" stroke-width="1.2" stroke-opacity="0.6"/>
+
+  <g fill="none" stroke="url(#nexusBlueGrad)" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round">
+    <!-- N -->
+    <path d="M 32 63 L 32 27 L 60 63 L 60 27" />
+
+    <!-- E -->
+    <path d="M 100 27 L 76 27 L 76 63 L 100 63 M 76 45 L 94 45" />
+
+    <!-- > (top chevron in sketch) -->
+    <path d="M 116 32 L 138 45 L 116 58" />
+
+    <!-- < (bottom chevron in sketch) -->
+    <path d="M 166 32 L 144 45 L 166 58" />
+
+    <!-- U -->
+    <path d="M 182 27 L 182 53 C 182 63 210 63 210 53 L 210 27" />
+
+    <!-- S -->
+    <path d="M 248 34 C 248 26 226 25 226 36 C 226 47 248 45 248 55 C 248 65 224 64 224 55" />
+  </g>
+
+  <!-- AI badge pill -->
+  <rect x="268" y="27" width="50" height="36" rx="8" fill="#1D4ED8"/>
+  <text x="293" y="52" fill="#FFFFFF" font-family="system-ui, -apple-system, sans-serif" font-size="19" font-weight="800" text-anchor="middle" letter-spacing="1">AI</text>
+</svg>
